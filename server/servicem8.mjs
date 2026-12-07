@@ -420,7 +420,12 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
             getList('jobactivity.json', activityFilter, apiKey),
             getList('staff.json', 'active eq 1', apiKey)
           ])
-          const scheduled = activities.filter(a => a.activity_was_scheduled === '1' || a.activity_was_scheduled === 1)
+          const scheduled = activities.filter(a => {
+            const wasScheduled = String(a.activity_was_scheduled) === '1'
+            const isActive = String(a.active) === '1'
+            const wasRecorded = String(a.activity_was_recorded) === '1'
+            return wasScheduled && (isActive || wasRecorded) && typeof a.start_date === 'string' && typeof a.end_date === 'string'
+          })
           const jobUuids = [...new Set(scheduled.map(a => a.job_uuid).filter(Boolean))]
           const jobs = await mapLimit(jobUuids, 8, async uuid => (await getList(`job/${encodeURIComponent(uuid)}.json`, null, apiKey))[0]).then(rows => rows.filter(Boolean))
           const lowerDate = new Date(`${from}T00:00:00Z`), upperDate = new Date(`${to}T00:00:00Z`)
@@ -453,6 +458,7 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
             if (!bySlot.has(key)) {
               const start = new Date(activity.start_date.replace(' ', 'T'))
               const end = new Date(activity.end_date.replace(' ', 'T'))
+              if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) continue
               const duration = Math.max(15, Math.round((end.getTime() - start.getTime()) / 60000))
               const title = (job.job_description || 'ServiceM8 booking').split('\n')[0].slice(0, 90)
               bySlot.set(key, {
