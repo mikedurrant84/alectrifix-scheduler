@@ -1,5 +1,5 @@
 /** Data boundary for the UI. Replace the demo implementation with calls to a separately hosted, authenticated backend when integration is approved. */
-export type JobStatus = 'Confirmed' | 'In progress' | 'Needs parts' | 'Unallocated'
+export type JobStatus = 'Confirmed' | 'In progress' | 'Needs parts' | 'Unallocated' | 'Quote' | 'Completed' | 'Work Order' | 'Unsuccessful'
 export type Job = {
   id: string; jobNumber?: string; title: string; customer: string; address: string; postcode: string
   serviceM8JobUuid?: string; companyUuid?: string

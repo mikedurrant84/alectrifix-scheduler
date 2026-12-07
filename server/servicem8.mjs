@@ -478,7 +478,7 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
                 date: activity.start_date.slice(0, 10),
                 start: activity.start_date.slice(11, 16),
                 duration,
-                status: 'Confirmed',
+                status: job.status || 'Confirmed',
                 notes: String(job.job_description || '').split('\n').slice(1).join('\n').trim(),
                 phone: company.phone || company.mobile || '',
                 color: '#dcebe2'
@@ -507,7 +507,7 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
               date: isValidDateKey(job.date) ? job.date : from,
               start: '',
               duration: 0,
-              status: 'Unallocated',
+              status: job.status || 'Work Order',
               notes: rest.join('\n').trim(),
               phone: company.phone || company.mobile || '',
               color: '#f4e7d4'
