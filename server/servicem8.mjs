@@ -300,6 +300,44 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected the request. Check API key access to job attachments.' : 'Could not load job attachments.' }))
         }
       })
+      server.middlewares.use('/api/servicem8/job-bookings', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        try {
+          const jobUuid = decodeURIComponent(new URL(req.url, 'http://localhost').pathname.replace(/^\//, ''))
+          if (!isUuid(jobUuid)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'A valid job reference is required.' })); return }
+          const records = await getList('jobactivity.json', `active eq 1 and job_uuid eq '${jobUuid}' and activity_was_scheduled eq '1'`, apiKey)
+          const scheduled = records.filter(item => String(item.activity_was_scheduled) === '1' && item.start_date && item.end_date)
+          const bySlot = new Map()
+          for (const activity of scheduled) {
+            const key = `${activity.start_date}|${activity.end_date}`
+            if (!bySlot.has(key)) {
+              const start = new Date(activity.start_date.replace(' ', 'T'))
+              const end = new Date(activity.end_date.replace(' ', 'T'))
+              bySlot.set(key, {
+                id: `${jobUuid}-${activity.start_date.replace(/[^0-9]/g, '').slice(0, 12)}`,
+                date: activity.start_date.slice(0, 10),
+                start: activity.start_date.slice(11, 16),
+                duration: Math.max(15, Math.round((end.getTime() - start.getTime()) / 60000)),
+                staffIds: [],
+                activityIds: []
+              })
+            }
+            const booking = bySlot.get(key)
+            if (activity.staff_uuid && !booking.staffIds.includes(activity.staff_uuid)) booking.staffIds.push(activity.staff_uuid)
+            if (activity.uuid && activity.staff_uuid) booking.activityIds.push({ uuid: activity.uuid, staffUuid: activity.staff_uuid })
+          }
+          const bookings = [...bySlot.values()].sort((a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`))
+          res.end(JSON.stringify({ bookings }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected the request. Check API key access to schedule entries.' : 'Could not load upcoming ServiceM8 bookings.' }))
+        }
+      })
       server.middlewares.use('/api/servicem8/job-file', async (req, res) => {
         res.setHeader('Cache-Control', 'no-store')
         res.setHeader('X-Content-Type-Options', 'nosniff')
