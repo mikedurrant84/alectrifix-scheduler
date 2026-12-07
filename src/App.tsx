@@ -413,6 +413,12 @@ function SchedulerApp() {
 function JobCostings({ job, connection, connectionCode, staff }: { job: Job; connection: 'demo'|'live'; connectionCode: string; staff: Staff[] }) {
   const [rows, setRows] = useState<JobCostingRow[]>([])
   const [status, setStatus] = useState<'loading'|'loaded'|'error'>('loading')
+  const [hourlyRate, setHourlyRate] = useState(() => localStorage.getItem('alectrifix-costings-hourly-rate-v1') || '')
+  const [multipliers, setMultipliers] = useState<Record<string, string>>(() => {
+    try { return JSON.parse(localStorage.getItem('alectrifix-costings-multipliers-v1') || '{}') as Record<string, string> } catch { return {} }
+  })
+  useEffect(() => { localStorage.setItem('alectrifix-costings-hourly-rate-v1', hourlyRate) }, [hourlyRate])
+  useEffect(() => { localStorage.setItem('alectrifix-costings-multipliers-v1', JSON.stringify(multipliers)) }, [multipliers])
   useEffect(() => {
     if (connection !== 'live' || !job.serviceM8JobUuid) { setRows([]); setStatus('loaded'); return }
     let current = true
@@ -433,7 +439,11 @@ function JobCostings({ job, connection, connectionCode, staff }: { job: Job; con
   if (!rows.length) return <div className="costings-panel"><h3>Recorded hours by staff member</h3><p className="notes">No recorded hours found for this job yet.</p></div>
   const totalMinutes = rows.reduce((total, row) => total + row.minutes, 0)
   const formatHours = (minutes: number) => `${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ''}`
-  return <div className="costings-panel"><h3>Recorded hours by staff member</h3><p className="costings-caption">Based on ServiceM8 activities marked as recorded.</p><div className="costings-list">{rows.map(row=><div className="costings-row" key={row.staffUuid}><span>{row.staffName || staff.find(person=>person.id===row.staffUuid)?.name || 'Staff member'}</span><b>{formatHours(row.minutes)}</b></div>)}</div><div className="costings-total"><span>Total recorded</span><b>{formatHours(totalMinutes)}</b></div></div>
+  const rate = Math.max(0, Number.parseFloat(hourlyRate) || 0)
+  const costFor = (row: JobCostingRow) => row.minutes / 60 * rate * (Number.parseFloat(multipliers[row.staffUuid] || '1') || 1)
+  const totalCost = rows.reduce((total, row) => total + costFor(row), 0)
+  const currency = (amount: number) => amount.toLocaleString('en-GB', { style: 'currency', currency: 'GBP' })
+  return <div className="costings-panel"><h3>Recorded hours by staff member</h3><p className="costings-caption">Based on ServiceM8 activities marked as recorded. The hourly rate and multipliers are saved on this device and used for this estimate.</p><label className="costings-rate-label" htmlFor="costings-hourly-rate">Hourly rate (£)</label><div className="costings-rate-field"><span>£</span><input id="costings-hourly-rate" type="number" min="0" step="0.01" inputMode="decimal" placeholder="0.00" value={hourlyRate} onChange={event=>setHourlyRate(event.target.value)}/><small>per hour</small></div><div className="costings-list">{rows.map(row=>{const multiplier=multipliers[row.staffUuid]||'1';return <div className="costings-row" key={row.staffUuid}><div className="costings-person"><span>{row.staffName || staff.find(person=>person.id===row.staffUuid)?.name || 'Staff member'}</span><b>{currency(costFor(row))}</b></div><div className="costings-hours"><span>{formatHours(row.minutes)}</span><label className="costings-multiplier-label" htmlFor={`costings-multiplier-${row.staffUuid}`}>Multiplier</label><select id={`costings-multiplier-${row.staffUuid}`} aria-label={`Multiplier for ${row.staffName}`} value={multiplier} onChange={event=>setMultipliers(current=>({...current,[row.staffUuid]:event.target.value}))}><option value="0.5">0.5x</option><option value="0.7">0.7x</option><option value="0.9">0.9x</option><option value="1">1x</option></select></div></div>})}</div><div className="costings-total"><span>Total recorded · {formatHours(totalMinutes)}</span><b>{currency(totalCost)}</b></div></div>
 }
 
 type BoundaryState = { failed: boolean; message: string }
