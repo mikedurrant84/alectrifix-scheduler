@@ -9,5 +9,10 @@ export default defineConfig(({ mode }) => {
     accessCode: env.ICLOUD_CALENDAR_ACCESS_CODE,
   }
   const deploymentAuth = { username: env.APP_USERNAME, password: env.APP_PASSWORD }
-  return { plugins: [react(), serviceM8Plugin(env.SERVICEM8_API_KEY, env.SCHEDULER_ACCESS_CODE, env.SERVICEM8_WRITES_ENABLED === 'true', personalCalendar, deploymentAuth)] }
+  return {
+    plugins: [react(), serviceM8Plugin(env.SERVICEM8_API_KEY, env.SCHEDULER_ACCESS_CODE, env.SERVICEM8_WRITES_ENABLED === 'true', personalCalendar, deploymentAuth)],
+    preview: {
+      allowedHosts: process.env.RENDER_EXTERNAL_HOSTNAME ? [process.env.RENDER_EXTERNAL_HOSTNAME] : [],
+    },
+  }
 })
