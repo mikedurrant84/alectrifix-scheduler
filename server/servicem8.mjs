@@ -300,6 +300,38 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected the request. Check API key access to job attachments.' : 'Could not load job attachments.' }))
         }
       })
+      server.middlewares.use('/api/servicem8/job-costings', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        try {
+          const jobUuid = decodeURIComponent(new URL(req.url, 'http://localhost').pathname.replace(/^\//, ''))
+          if (!isUuid(jobUuid)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'A valid job reference is required.' })); return }
+          const [activities, staffRecords] = await Promise.all([
+            getList('jobactivity.json', `job_uuid eq '${jobUuid}'`, apiKey),
+            getList('staff.json', null, apiKey)
+          ])
+          const staffById = new Map(staffRecords.map(person => [person.uuid, [person.first, person.last].filter(Boolean).join(' ') || 'Staff member']))
+          const minutesByStaff = new Map()
+          for (const activity of activities) {
+            if (String(activity.activity_was_recorded) !== '1' || !activity.staff_uuid || typeof activity.start_date !== 'string' || typeof activity.end_date !== 'string') continue
+            if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date) || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.end_date)) continue
+            const start = Date.parse(`${activity.start_date.replace(' ', 'T')}Z`)
+            const end = Date.parse(`${activity.end_date.replace(' ', 'T')}Z`)
+            if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue
+            const minutes = Math.round((end - start) / 60000)
+            minutesByStaff.set(activity.staff_uuid, (minutesByStaff.get(activity.staff_uuid) || 0) + minutes)
+          }
+          const rows = [...minutesByStaff.entries()].map(([staffUuid, minutes]) => ({ staffUuid, staffName: staffById.get(staffUuid) || 'Former staff member', minutes })).sort((a, b) => b.minutes - a.minutes)
+          res.end(JSON.stringify({ rows }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected the request. Check API key access to recorded schedule entries.' : 'Could not load recorded job hours.' }))
+        }
+      })
       server.middlewares.use('/api/servicem8/job-bookings', async (req, res) => {
         res.setHeader('Content-Type', 'application/json')
         res.setHeader('Cache-Control', 'no-store')
