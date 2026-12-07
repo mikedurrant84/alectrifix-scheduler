@@ -12,6 +12,10 @@ type PersonalCalendarEvent = { id: string; title: string; start: string; end: st
 const baseDate = new Date()
 const dateAt = (offset: number) => { const d = new Date(baseDate); d.setDate(d.getDate() + offset); return d }
 const dayKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
+const offsetForDay = (value: string) => {
+  const [year, month, day] = value.split('-').map(Number)
+  return Math.round((Date.UTC(year, month - 1, day) - Date.UTC(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate())) / 86400000)
+}
 const fmtDay = (d: Date, opts: Intl.DateTimeFormatOptions) => Number.isFinite(d.getTime()) ? new Intl.DateTimeFormat('en-GB', opts).format(d) : 'Date unavailable'
 const fmtTimestamp = (value: string) => { const date = new Date(value.replace(' ', 'T')); return Number.isNaN(date.getTime()) ? value : date.toLocaleString('en-GB') }
 const assignedStaff = (job: Job) => job.staffIds ?? (job.staffId ? [job.staffId] : [])
@@ -103,7 +107,7 @@ function SchedulerApp() {
 
   const days = useMemo(() => {
     const count = range === 'Day' ? 1 : range === 'Week' ? 7 : 14
-    const start = dateAt(range === 'Day' ? offset : offset * count)
+    const start = dateAt(offset)
     return Array.from({ length: count }, (_, i) => { const d = new Date(start); d.setDate(d.getDate()+i); return d })
   }, [range, offset])
   useEffect(() => {
@@ -276,7 +280,7 @@ function SchedulerApp() {
     const sameCustomer = selected.companyUuid && job.companyUuid ? selected.companyUuid === job.companyUuid : job.customer === selected.customer
     return sameCustomer && !job.isUnscheduled && job.id !== selected.id
   })).filter(job => `${job.date} ${job.start}` > `${selected.date} ${selected.start || '00:00'}`).sort((a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`)) : []
-  const shift = (step: number) => setOffset(n => n+step)
+  const shift = (step: number) => setOffset(n => n + step * (range === 'Day' ? 1 : range === 'Week' ? 7 : 14))
   const connectServiceM8 = async () => {
     try {
       const response = await fetch('/api/servicem8/config')
@@ -386,7 +390,7 @@ function SchedulerApp() {
           <div className="range-control">{(['Day','Week','Fortnight'] as Range[]).map(r=><button key={r} className={range===r?'active':''} onClick={()=>{setRange(r);setOffset(0)}}>{r}</button>)}</div>
           <div className="toolbar-right"><div className="search-box"><Search size={15}/><input aria-label="Search jobs" placeholder="Search jobs..." value={query} onChange={e=>setQuery(e.target.value)}/><kbd>⌘ K</kbd></div><button className="filter-btn"><SlidersHorizontal size={15}/><span>Filter</span></button></div>
         </div>
-        <div className="date-toolbar"><div className="date-nav"><button className="arrow-btn" onClick={()=>shift(-1)} aria-label="Previous period"><ArrowLeft size={17}/></button><button className="today-btn" onClick={()=>setOffset(0)}>Today</button><button className="arrow-btn" onClick={()=>shift(1)} aria-label="Next period"><ArrowRight size={17}/></button><h2>{dateLabel}</h2></div><button className="team-select"><span className="team-stack">{staff.slice(0,3).map(s=><i key={s.id} style={{background:s.color}}>{s.initials[0]}</i>)}</span> All team <ChevronDown size={14}/></button></div>
+        <div className="date-toolbar"><div className="date-nav"><button className="arrow-btn" onClick={()=>shift(-1)} aria-label="Previous period"><ArrowLeft size={17}/></button><button className="today-btn" onClick={()=>setOffset(0)}>Today</button><button className="arrow-btn" onClick={()=>shift(1)} aria-label="Next period"><ArrowRight size={17}/></button><label className="date-picker-label"><span>{dateLabel}</span><input type="date" aria-label="Choose schedule date" value={dayKey(days[0])} onChange={event=>{if(event.target.value)setOffset(offsetForDay(event.target.value))}}/></label></div><button className="team-select"><span className="team-stack">{staff.slice(0,3).map(s=><i key={s.id} style={{background:s.color}}>{s.initials[0]}</i>)}</span> All team <ChevronDown size={14}/></button></div>
         {view==='Staff planner' ? <div className={`schedule-grid ${range!=='Day'?'multi-day':''}`}>
           <div className="grid-head"><div className="staff-head">TEAM <span>({staff.length})</span></div>{days.map(d=><div key={dayKey(d)} className={`day-head ${dayKey(d)===dayKey(baseDate)?'is-today':''}`}><span>{fmtDay(d,{weekday:'short'}).toUpperCase()}</span><strong>{fmtDay(d,{day:'numeric'})}</strong></div>)}</div>
           {staff.map(person=><div className="staff-row" key={person.id}><div className="staff-cell"><div className="staff-avatar" style={{background:person.color}}>{person.initials}</div><div><b>{person.name}</b><span>{person.role}</span></div><button aria-label={`More options for ${person.name}`}><MoreHorizontal size={17}/></button></div>{days.map(d=><div key={dayKey(d)} className="day-cell"><div className="day-cell-jobs">{filteredJobs.filter(j=>assignedStaff(j).includes(person.id)&&j.date===dayKey(d)).map(j=><JobCard key={j.id} job={j} onClick={()=>setSelected(j)}/>)}</div></div>)}</div>)}
