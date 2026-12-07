@@ -1,0 +1,574 @@
+import { timingSafeEqual } from 'node:crypto'
+import ICAL from 'ical.js'
+
+const API_ROOT = 'https://api.servicem8.com/api_1.0'
+
+
+async function fetchIcloudCalendarFeed(rawUrl) {
+  let current = String(rawUrl).trim().replace(/^webcal:/i, 'https:')
+  for (let redirects = 0; redirects <= 4; redirects += 1) {
+    const url = new URL(current)
+    if (url.protocol !== 'https:' || !(url.hostname === 'icloud.com' || url.hostname.endsWith('.icloud.com'))) throw new Error('Only HTTPS iCloud calendar feeds are supported.')
+    const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(20000), headers: { Accept: 'text/calendar, text/plain;q=0.9' } })
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      if (redirects === 4) throw new Error('Too many calendar redirects.')
+      const location = response.headers.get('location')
+      if (!location) throw new Error('Missing calendar redirect location.')
+      current = new URL(location, url).toString()
+      continue
+    }
+    if (!response.ok) throw new Error('Calendar feed request failed.')
+    if (Number(response.headers.get('content-length') || 0) > 5 * 1024 * 1024) throw new Error('Calendar feed is too large.')
+    const body = await response.text()
+    if (Buffer.byteLength(body, 'utf8') > 5 * 1024 * 1024 || !body.includes('BEGIN:VCALENDAR')) throw new Error('Invalid iCalendar feed.')
+    return body
+  }
+  throw new Error('Could not load iCloud calendar feed.')
+}
+
+function parseIcloudCalendarEvents(ics, rangeFrom, rangeTo) {
+  const root = new ICAL.Component(ICAL.parse(ics)[1])
+  const result = []
+  const dateKey = value => `${value.year}-${String(value.month).padStart(2, '0')}-${String(value.day).padStart(2, '0')}`
+  const add = (event, start, end, id) => {
+    const calendarDate = dateKey(start)
+    const endCalendarDate = dateKey(end)
+    if (endCalendarDate < rangeFrom || calendarDate > rangeTo || event.status === 'CANCELLED') return
+    result.push({ id, title: event.summary || 'Personal event', start: start.toJSDate().toISOString(), end: end.toJSDate().toISOString(), calendarDate, endCalendarDate, startMinute: start.hour * 60 + start.minute, endMinute: end.hour * 60 + end.minute, allDay: Boolean(start.isDate) })
+  }
+  for (const component of root.getAllSubcomponents('vevent')) {
+    const event = new ICAL.Event(component)
+    if (!component.getFirstProperty('rrule')) {
+      add(event, event.startDate, event.endDate, `${event.uid}:${event.startDate.toString()}`)
+      continue
+    }
+    const expansion = new ICAL.RecurExpansion({ component, dtstart: event.startDate })
+    let occurrence
+    let count = 0
+    while ((occurrence = expansion.next()) && count < 20000) {
+      const details = event.getOccurrenceDetails(occurrence)
+      const startsOn = dateKey(details.startDate)
+      if (startsOn > rangeTo) break
+      add(event, details.startDate, details.endDate, `${event.uid}:${details.startDate.toString()}`)
+      count += 1
+    }
+  }
+  return result.sort((a, b) => a.start.localeCompare(b.start))
+}
+
+export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, personalCalendar = {}, deploymentAuth = {}) {
+  return {
+    name: 'alectrifix-servicem8-readonly',
+    configurePreviewServer(server) {
+      const username = String(deploymentAuth.username || '')
+      const password = String(deploymentAuth.password || '')
+      if (!username || password.length < 20) throw new Error('Set APP_USERNAME and a private APP_PASSWORD of at least 20 characters before starting the hosted app.')
+      const expected = Buffer.from(`${username}:${password}`)
+      server.middlewares.use((req, res, next) => {
+        const pathname = new URL(req.url || '/', 'http://localhost').pathname
+        if (pathname === '/healthz') { res.statusCode = 200; res.setHeader('Content-Type', 'application/json'); res.end('{"ok":true}'); return }
+        const match = String(req.headers.authorization || '').match(/^Basic\s+(.+)$/i)
+        const supplied = match ? Buffer.from(match[1], 'base64') : Buffer.alloc(0)
+        if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) {
+          res.statusCode = 401
+          res.setHeader('WWW-Authenticate', 'Basic realm="Alectrifix Scheduler", charset="UTF-8"')
+          res.setHeader('Cache-Control', 'no-store')
+          res.end('Sign in to use the Alectrifix Scheduler.')
+          return
+        }
+        next()
+      })
+      serviceM8Plugin(apiKey, accessCode, writesEnabled, personalCalendar).configureServer(server)
+    },
+    configureServer(server) {
+      server.middlewares.use('/api/icloud-calendar/config', (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        const configured = Boolean(personalCalendar.icsUrl && personalCalendar.accessCode)
+        res.end(JSON.stringify({ configured }))
+      })
+      server.middlewares.use('/api/icloud-calendar/events', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'iCloud calendar is read-only.' })); return }
+        if (!personalCalendar.icsUrl || !personalCalendar.accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'Add the iCalendar feed settings in the local environment first.' })); return }
+        if (!hasValidAccessCode(req, personalCalendar.accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The personal calendar access code is incorrect.' })); return }
+        try {
+          const url = new URL(req.url, 'http://localhost')
+          const from = url.searchParams.get('from') || ''
+          const to = url.searchParams.get('to') || ''
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'Choose a valid calendar date range.' })); return }
+          const start = new Date(`${from}T00:00:00`)
+          const end = new Date(`${to}T00:00:00`)
+          end.setDate(end.getDate() + 1)
+          if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start || end - start > 32 * 24 * 60 * 60 * 1000) { res.statusCode = 400; res.end(JSON.stringify({ error: 'The calendar view can cover up to 31 days.' })); return }
+          const ics = await fetchIcloudCalendarFeed(personalCalendar.icsUrl)
+          const events = parseIcloudCalendarEvents(ics, from, to)
+          res.end(JSON.stringify({ events }))
+        } catch {
+          res.statusCode = 502
+          res.end(JSON.stringify({ error: 'Could not read the iCalendar feed. Check that the iCloud calendar link is current and public.' }))
+        }
+      })
+      server.middlewares.use('/api/servicem8/config', (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        res.end(JSON.stringify({ configured: Boolean(apiKey && accessCode), writesEnabled }))
+      })
+      server.middlewares.use('/api/servicem8/customers', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        try {
+          const records = await getList('company.json', 'active eq 1', apiKey)
+          const customers = records.map(company => ({
+            uuid: company.uuid,
+            name: company.name || [company.first, company.last].filter(Boolean).join(' ') || 'Customer',
+            phone: company.phone || company.mobile || '',
+            address: [company.address_street, company.address_city, company.address_state, company.address_postcode, company.address_country].filter(Boolean).join(', ') || company.address || company.billing_address || '',
+            postcode: company.address_postcode || ''
+          })).sort((a, b) => a.name.localeCompare(b.name))
+          res.end(JSON.stringify({ customers }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected the request. Check API access to customers.' : 'Could not load ServiceM8 customers.' }))
+        }
+      })
+      server.middlewares.use('/api/servicem8/customer', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'POST') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        if (!writesEnabled) { res.statusCode = 423; res.end(JSON.stringify({ error: 'Live customer changes are turned off until approved.' })); return }
+        try {
+          const body = await readJson(req)
+          const name = String(body.name || '').trim()
+          const address = String(body.address || '').trim()
+          const postcode = String(body.postcode || '').trim()
+          if (!name || name.length > 100 || address.length > 500 || postcode.length > 20) {
+            res.statusCode = 400; res.end(JSON.stringify({ error: 'Enter a customer name and check the address and postcode lengths.' })); return
+          }
+          const fullAddress = [address, postcode].filter(Boolean).join(', ')
+          const payload = { name }
+          if (fullAddress) payload.address = fullAddress
+          if (address) payload.address_street = address
+          if (postcode) payload.address_postcode = postcode
+          const created = await postServiceM8('company.json', payload, apiKey)
+          if (!isUuid(created.uuid)) throw new Error('ServiceM8 may have created this customer but did not return its reference. Check ServiceM8 before trying again.')
+          res.end(JSON.stringify({ customer: { uuid: created.uuid, name, address: fullAddress, postcode, phone: '' } }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected customer creation. Check the API key and customer access.' : error.message || 'Could not create the ServiceM8 customer.' }))
+        }
+      })
+      server.middlewares.use('/api/servicem8/booking', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'POST') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        if (!writesEnabled) { res.statusCode = 423; res.end(JSON.stringify({ error: 'Live booking changes are turned off until approved.' })); return }
+        let createdJobUuid = null
+        try {
+          const body = await readJson(req)
+          const { mode, jobUuid, companyUuid, title, notes, address, date, start, duration, staffIds, scheduleNow = true, activityIds = [] } = body
+          if (!['create', 'update'].includes(mode) || typeof title !== 'string' || !title.trim() || typeof address !== 'string' || !address.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(date || '') || !Array.isArray(staffIds) || new Set(staffIds).size !== staffIds.length || !staffIds.every(isUuid) || (scheduleNow && (!staffIds.length || !/^([01]\d|2[0-3]):[0-5]\d$/.test(start || '') || !Number.isInteger(duration) || duration < 15 || duration > 720))) {
+            res.statusCode = 400; res.end(JSON.stringify({ error: scheduleNow ? 'Complete the customer, job description, address, date, time, duration, and at least one staff member.' : 'Complete the customer, job description, address, and job date.' })); return
+          }
+          if (!isUuid(companyUuid)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'Choose an active ServiceM8 customer.' })); return }
+          const companies = await getList(`company/${encodeURIComponent(companyUuid)}.json`, null, apiKey)
+          const company = companies[0]
+          if (!company || String(company.active) === '0') { res.statusCode = 400; res.end(JSON.stringify({ error: 'Choose an active ServiceM8 customer.' })); return }
+          const activeStaff = await getList('staff.json', 'active eq 1', apiKey)
+          const activeStaffIds = new Set(activeStaff.map(person => person.uuid))
+          if (staffIds.some(id => !activeStaffIds.has(id))) { res.statusCode = 400; res.end(JSON.stringify({ error: 'One or more selected staff members are no longer active.' })); return }
+          let startDate, endDate
+          if (scheduleNow) {
+            startDate = `${date} ${start}:00`
+            const [hour, minute] = start.split(':').map(Number)
+            const endTotal = hour * 60 + minute + duration
+            const endDay = new Date(`${date}T00:00:00Z`)
+            endDay.setUTCDate(endDay.getUTCDate() + Math.floor(endTotal / 1440))
+            endDate = `${endDay.toISOString().slice(0, 10)} ${String(Math.floor(endTotal % 1440 / 60)).padStart(2, '0')}:${String(endTotal % 60).padStart(2, '0')}:00`
+          }
+          let savedJobUuid = jobUuid
+          if (mode === 'create') {
+            if (jobUuid) { res.statusCode = 400; res.end(JSON.stringify({ error: 'A new booking cannot include an existing job reference.' })); return }
+            const created = await postServiceM8('job.json', { company_uuid: companyUuid, status: 'Work Order', date, job_description: [title.trim(), String(notes || '').trim()].filter(Boolean).join('\n\n'), job_address: address.trim() }, apiKey)
+            savedJobUuid = created.uuid
+            if (!isUuid(savedJobUuid)) throw new Error('ServiceM8 created the job but did not return its reference.')
+            createdJobUuid = savedJobUuid
+            if (scheduleNow) await Promise.all(staffIds.map(staffUuid => postServiceM8('jobactivity.json', { job_uuid: savedJobUuid, staff_uuid: staffUuid, start_date: startDate, end_date: endDate, activity_was_scheduled: '1', activity_was_recorded: '0' }, apiKey)))
+          } else {
+            if (!isUuid(jobUuid) || !Array.isArray(activityIds) || !activityIds.every(item => isUuid(item.uuid) && isUuid(item.staffUuid))) { res.statusCode = 400; res.end(JSON.stringify({ error: 'The selected schedule booking is missing its ServiceM8 activity reference.' })); return }
+            const liveJob = (await getList(`job/${encodeURIComponent(jobUuid)}.json`, null, apiKey))[0]
+            if (!liveJob || String(liveJob.active) === '0' || liveJob.company_uuid !== companyUuid) { res.statusCode = 404; res.end(JSON.stringify({ error: 'The ServiceM8 job could not be confirmed.' })); return }
+            const currentActivities = await getList('jobactivity.json', `active eq 1 and job_uuid eq '${jobUuid}'`, apiKey)
+            const selectedIds = new Set(activityIds.map(item => item.uuid))
+            const selectedActivities = currentActivities.filter(activity => selectedIds.has(activity.uuid) && String(activity.activity_was_scheduled) === '1')
+            if (selectedActivities.length !== activityIds.length || selectedActivities.some(activity => !activityIds.some(item => item.uuid === activity.uuid && item.staffUuid === activity.staff_uuid))) { res.statusCode = 409; res.end(JSON.stringify({ error: 'The booking changed in ServiceM8. Refresh the schedule and try again.' })); return }
+            await postServiceM8(`job/${encodeURIComponent(jobUuid)}.json`, { job_description: [title.trim(), String(notes || '').trim()].filter(Boolean).join('\n\n'), job_address: address.trim() }, apiKey)
+            const activitiesByStaff = new Map(selectedActivities.map(activity => [activity.staff_uuid, activity]))
+            const operations = []
+            for (const [staffUuid, activity] of activitiesByStaff) {
+              if (scheduleNow && staffIds.includes(staffUuid)) operations.push(postServiceM8(`jobactivity/${encodeURIComponent(activity.uuid)}.json`, { staff_uuid: staffUuid, start_date: startDate, end_date: endDate, activity_was_scheduled: '1', activity_was_recorded: '0' }, apiKey))
+              else operations.push(deleteServiceM8(`jobactivity/${encodeURIComponent(activity.uuid)}.json`, apiKey))
+            }
+            if (scheduleNow) for (const staffUuid of staffIds) if (!activitiesByStaff.has(staffUuid)) operations.push(postServiceM8('jobactivity.json', { job_uuid: jobUuid, staff_uuid: staffUuid, start_date: startDate, end_date: endDate, activity_was_scheduled: '1', activity_was_recorded: '0' }, apiKey))
+            await Promise.all(operations)
+          }
+          res.end(JSON.stringify({ ok: true, jobUuid: savedJobUuid }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected the change. Check API permissions for jobs and schedule.' : error.message || 'Could not save the ServiceM8 booking. Some earlier changes may already have been applied.', createdJobUuid }))
+        }
+      })
+      server.middlewares.use('/api/servicem8/job-note', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        const suppliedCode = String(req.headers['x-scheduler-access-code'] || '')
+        const expected = Buffer.from(accessCode)
+        const supplied = Buffer.from(suppliedCode)
+        if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        try {
+          const jobUuid = decodeURIComponent(new URL(req.url, 'http://localhost').pathname.replace(/^\//, ''))
+          if (!/^[0-9a-f-]{36}$/i.test(jobUuid)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'A valid job reference is required.' })); return }
+          const records = await getList('note.json', `active eq 1 and related_object eq 'job' and related_object_uuid eq '${jobUuid}'`, apiKey)
+          const notes = records.filter(item => item.note && item.create_date).sort((a, b) => String(b.create_date).localeCompare(String(a.create_date))).map(item => ({ note: item.note, createDate: item.create_date, authorStaffUuid: item.created_by_staff_uuid || item.edit_by_staff_uuid || null }))
+          res.end(JSON.stringify({ notes }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected the request. Check API key access to job notes.' : 'Could not load the latest ServiceM8 job note.' }))
+        }
+      })
+      server.middlewares.use('/api/servicem8/job-photos', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        try {
+          const jobUuid = decodeURIComponent(new URL(req.url, 'http://localhost').pathname.replace(/^\//, ''))
+          if (!isUuid(jobUuid)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'A valid job reference is required.' })); return }
+          const records = await getList('attachment.json', `active eq 1 and related_object_uuid eq '${jobUuid}'`, apiKey)
+          const photos = records.filter(item => String(item.related_object || '').toLowerCase() === 'job' && item.related_object_uuid === jobUuid && isImageAttachment(item)).sort((a, b) => String(b.timestamp || b.edit_date || '').localeCompare(String(a.timestamp || a.edit_date || ''))).map(item => ({
+            uuid: item.uuid,
+            name: item.attachment_name || 'Job photo',
+            timestamp: item.timestamp || item.edit_date || null,
+            authorStaffUuid: item.created_by_staff_uuid || null,
+            fileType: attachmentFileType(item)
+          }))
+          res.end(JSON.stringify({ photos }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected the request. Check API key access to job photos.' : 'Could not load the ServiceM8 job photos.' }))
+        }
+      })
+      server.middlewares.use('/api/servicem8/job-files', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        try {
+          const jobUuid = decodeURIComponent(new URL(req.url, 'http://localhost').pathname.replace(/^\//, ''))
+          if (!isUuid(jobUuid)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'A valid job reference is required.' })); return }
+          const records = await getList('attachment.json', `active eq 1 and related_object_uuid eq '${jobUuid}'`, apiKey)
+          const files = records.filter(item => String(item.related_object || '').toLowerCase() === 'job' && item.related_object_uuid === jobUuid && !isImageAttachment(item)).sort((a, b) => String(b.timestamp || b.edit_date || '').localeCompare(String(a.timestamp || a.edit_date || ''))).map(item => ({
+            uuid: item.uuid,
+            name: item.attachment_name || 'Job attachment',
+            timestamp: item.timestamp || item.edit_date || null,
+            authorStaffUuid: item.created_by_staff_uuid || null,
+            fileType: String(item.file_type || '')
+          }))
+          res.end(JSON.stringify({ files }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected the request. Check API key access to job attachments.' : 'Could not load job attachments.' }))
+        }
+      })
+      server.middlewares.use('/api/servicem8/job-file', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store')
+        res.setHeader('X-Content-Type-Options', 'nosniff')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end('Method not allowed'); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end('The local connection is not configured.'); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end('The local access code is incorrect.'); return }
+        try {
+          const [jobUuid, fileUuid] = new URL(req.url, 'http://localhost').pathname.replace(/^\//, '').split('/').map(decodeURIComponent)
+          if (!isUuid(jobUuid) || !isUuid(fileUuid)) { res.statusCode = 400; res.end('A valid job and file reference are required.'); return }
+          const attachment = (await getList(`dboattachment/${encodeURIComponent(fileUuid)}.json`, null, apiKey))[0]
+          if (!attachment || String(attachment.related_object || '').toLowerCase() !== 'job' || attachment.related_object_uuid !== jobUuid || isImageAttachment(attachment)) { res.statusCode = 404; res.end('File not found for this job.'); return }
+          const fileResponse = await fetch(`${API_ROOT}/attachment/${encodeURIComponent(fileUuid)}.file`, { headers: { 'X-API-Key': apiKey }, redirect: 'manual' })
+          if (fileResponse.status !== 302 && fileResponse.status !== 301) { res.statusCode = fileResponse.status; res.end('Could not retrieve the ServiceM8 file.'); return }
+          const location = fileResponse.headers.get('location')
+          if (!location) { res.statusCode = 502; res.end('ServiceM8 did not provide the file location.'); return }
+          const storageUrl = new URL(location)
+          if (storageUrl.protocol !== 'https:') { res.statusCode = 502; res.end('ServiceM8 returned an invalid file location.'); return }
+          const storageResponse = await fetch(storageUrl)
+          if (!storageResponse.ok || !storageResponse.body) { res.statusCode = 502; res.end('Could not retrieve the stored file.'); return }
+          const name = String(attachment.attachment_name || 'job-attachment').replace(/[\r\n\\"]+/g, '_')
+          res.statusCode = 200
+          res.setHeader('Content-Type', safeAttachmentMime(attachment.file_type, storageResponse.headers.get('content-type')))
+          res.setHeader('Content-Disposition', `attachment; filename="${name}"; filename*=UTF-8''${encodeURIComponent(name)}`)
+          if (storageResponse.headers.get('content-length')) res.setHeader('Content-Length', storageResponse.headers.get('content-length'))
+          for await (const chunk of storageResponse.body) res.write(chunk)
+          res.end()
+        } catch {
+          if (!res.headersSent) res.statusCode = 502
+          res.end('Could not load the ServiceM8 file.')
+        }
+      })
+      server.middlewares.use('/api/servicem8/job-photo', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store')
+        res.setHeader('X-Content-Type-Options', 'nosniff')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end('Method not allowed'); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end('The local connection is not configured.'); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end('The local access code is incorrect.'); return }
+        try {
+          const [jobUuid, photoUuid] = new URL(req.url, 'http://localhost').pathname.replace(/^\//, '').split('/').map(decodeURIComponent)
+          if (!isUuid(jobUuid) || !isUuid(photoUuid)) { res.statusCode = 400; res.end('A valid job and photo reference are required.'); return }
+          const attachment = (await getList(`dboattachment/${encodeURIComponent(photoUuid)}.json`, null, apiKey))[0]
+          if (!attachment || String(attachment.related_object || '').toLowerCase() !== 'job' || attachment.related_object_uuid !== jobUuid || !isImageAttachment(attachment)) { res.statusCode = 404; res.end('Photo not found for this job.'); return }
+          const fileResponse = await fetch(`${API_ROOT}/attachment/${encodeURIComponent(photoUuid)}.file`, { headers: { 'X-API-Key': apiKey }, redirect: 'manual' })
+          if (fileResponse.status !== 302 && fileResponse.status !== 301) { res.statusCode = fileResponse.status; res.end('Could not retrieve the ServiceM8 photo.'); return }
+          const location = fileResponse.headers.get('location')
+          if (!location) { res.statusCode = 502; res.end('ServiceM8 did not provide the photo location.'); return }
+          const storageUrl = new URL(location)
+          if (storageUrl.protocol !== 'https:') { res.statusCode = 502; res.end('ServiceM8 returned an invalid photo location.'); return }
+          const storageResponse = await fetch(storageUrl)
+          if (!storageResponse.ok || !storageResponse.body) { res.statusCode = 502; res.end('Could not retrieve the stored photo.'); return }
+          res.statusCode = 200
+          const storageType = storageResponse.headers.get('content-type') || ''
+          res.setHeader('Content-Type', storageType.startsWith('image/') && storageType !== 'image/svg+xml' ? storageType : imageContentType(attachmentFileType(attachment)))
+          if (storageResponse.headers.get('content-length')) res.setHeader('Content-Length', storageResponse.headers.get('content-length'))
+          for await (const chunk of storageResponse.body) res.write(chunk)
+          res.end()
+        } catch {
+          if (!res.headersSent) res.statusCode = 502
+          res.end('Could not load the ServiceM8 photo.')
+        }
+      })
+      server.middlewares.use('/api/servicem8/schedule', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        const suppliedCode = String(req.headers['x-scheduler-access-code'] || '')
+        const expected = Buffer.from(accessCode)
+        const supplied = Buffer.from(suppliedCode)
+        if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        try {
+          const parsed = new URL(req.url, 'http://localhost')
+          const from = parsed.searchParams.get('from')
+          const to = parsed.searchParams.get('to')
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(from || '') || !/^\d{4}-\d{2}-\d{2}$/.test(to || '') || from > to) {
+            res.statusCode = 400; res.end(JSON.stringify({ error: 'A valid date range is required.' })); return
+          }
+          const activityFilter = `active eq 1 and activity_was_scheduled eq '1' and start_date gt '${from} 00:00:00' and start_date lt '${to} 23:59:59'`
+          const [activities, staffRecords] = await Promise.all([
+            getList('jobactivity.json', activityFilter, apiKey),
+            getList('staff.json', 'active eq 1', apiKey)
+          ])
+          const scheduled = activities.filter(a => a.activity_was_scheduled === '1' || a.activity_was_scheduled === 1)
+          const jobUuids = [...new Set(scheduled.map(a => a.job_uuid).filter(Boolean))]
+          const jobs = await mapLimit(jobUuids, 8, async uuid => (await getList(`job/${encodeURIComponent(uuid)}.json`, null, apiKey))[0]).then(rows => rows.filter(Boolean))
+          const lowerDate = new Date(`${from}T00:00:00Z`), upperDate = new Date(`${to}T00:00:00Z`)
+          lowerDate.setUTCDate(lowerDate.getUTCDate() - 1); upperDate.setUTCDate(upperDate.getUTCDate() + 1)
+          const unscheduledCandidates = await getList('job.json', `active eq 1 and status eq 'Work Order' and date gt '${lowerDate.toISOString().slice(0, 10)}' and date lt '${upperDate.toISOString().slice(0, 10)}'`, apiKey)
+          const scheduledJobSet = new Set(jobUuids)
+          const unscheduledJobs = await mapLimit(unscheduledCandidates.filter(job => !scheduledJobSet.has(job.uuid)), 8, async job => {
+            const jobActivities = await getList('jobactivity.json', `active eq 1 and job_uuid eq '${job.uuid}'`, apiKey)
+            return jobActivities.some(activity => String(activity.activity_was_scheduled) === '1') ? null : job
+          }).then(rows => rows.filter(Boolean))
+          const allJobs = [...jobs, ...unscheduledJobs]
+          const companiesById = new Map()
+          const companyUuids = [...new Set(allJobs.map(j => j.company_uuid).filter(Boolean))]
+          const companies = await mapLimit(companyUuids, 8, async uuid => (await getList(`company/${encodeURIComponent(uuid)}.json`, null, apiKey))[0]).then(rows => rows.filter(Boolean))
+          for (const company of companies) companiesById.set(company.uuid, company)
+          const jobsById = new Map(jobs.map(job => [job.uuid, job]))
+          const staff = staffRecords.filter(person => person.active === 1 || person.active === '1').map(person => ({
+            id: person.uuid,
+            name: [person.first, person.last].filter(Boolean).join(' ') || 'Staff member',
+            role: person.job_title || 'Staff',
+            initials: [person.first, person.last].filter(Boolean).map(s => s[0]).join('').toUpperCase() || 'SM',
+            color: person.color || '#dcebe2'
+          }))
+          const bySlot = new Map()
+          for (const activity of scheduled) {
+            const job = jobsById.get(activity.job_uuid)
+            if (!job || !activity.start_date || !activity.end_date) continue
+            const key = `${activity.job_uuid}|${activity.start_date}|${activity.end_date}`
+            const company = companiesById.get(job.company_uuid) || {}
+            if (!bySlot.has(key)) {
+              const start = new Date(activity.start_date.replace(' ', 'T'))
+              const end = new Date(activity.end_date.replace(' ', 'T'))
+              const duration = Math.max(15, Math.round((end.getTime() - start.getTime()) / 60000))
+              const title = (job.job_description || 'ServiceM8 booking').split('\n')[0].slice(0, 90)
+              bySlot.set(key, {
+                id: `${job.uuid}-${activity.start_date.replace(/[^0-9]/g, '').slice(0, 12)}`,
+                serviceM8JobUuid: job.uuid,
+                companyUuid: job.company_uuid,
+                activityIds: [],
+                jobNumber: job.generated_job_id || '',
+                title,
+                customer: company.name || [company.first, company.last].filter(Boolean).join(' ') || 'Customer',
+                address: job.job_address || '',
+                postcode: job.geo_postcode || '',
+                staffIds: [],
+                date: activity.start_date.slice(0, 10),
+                start: activity.start_date.slice(11, 16),
+                duration,
+                status: 'Confirmed',
+                notes: String(job.job_description || '').split('\n').slice(1).join('\n').trim(),
+                phone: company.phone || company.mobile || '',
+                color: '#dcebe2'
+              })
+            }
+            const item = bySlot.get(key)
+            if (activity.staff_uuid && !item.staffIds.includes(activity.staff_uuid)) item.staffIds.push(activity.staff_uuid)
+            if (activity.uuid && activity.staff_uuid) item.activityIds.push({ uuid: activity.uuid, staffUuid: activity.staff_uuid })
+          }
+          for (const job of unscheduledJobs) {
+            const company = companiesById.get(job.company_uuid) || {}
+            const description = String(job.job_description || '')
+            const [title, ...rest] = description.split('\n')
+            bySlot.set(`${job.uuid}|unscheduled`, {
+              id: job.uuid,
+              serviceM8JobUuid: job.uuid,
+              companyUuid: job.company_uuid,
+              activityIds: [],
+              isUnscheduled: true,
+              jobNumber: job.generated_job_id || '',
+              title: (title || 'ServiceM8 job').slice(0, 90),
+              customer: company.name || [company.first, company.last].filter(Boolean).join(' ') || 'Customer',
+              address: job.job_address || '',
+              postcode: job.geo_postcode || '',
+              staffIds: [],
+              date: job.date || from,
+              start: '',
+              duration: 0,
+              status: 'Unallocated',
+              notes: rest.join('\n').trim(),
+              phone: company.phone || company.mobile || '',
+              color: '#f4e7d4'
+            })
+          }
+          res.end(JSON.stringify({ staff, jobs: [...bySlot.values()] }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          const resource = error?.serviceM8Resource || 'schedule data'
+          const apiError = status === 401
+            ? 'ServiceM8 did not accept the API key (HTTP 401). Check that it belongs to this account and is current.'
+            : status === 403
+              ? `ServiceM8 blocked access to ${resource} (HTTP 403). Check the API key’s access level.`
+              : 'Could not load the ServiceM8 schedule.'
+          res.end(JSON.stringify({ error: apiError }))
+        }
+      })
+    }
+  }
+}
+
+async function getList(path, filter, apiKey) {
+  const url = new URL(`${API_ROOT}/${path}`)
+  if (filter) url.searchParams.set('$filter', filter)
+  const response = await fetch(url, { headers: { 'X-API-Key': apiKey, Accept: 'application/json' } })
+  if (!response.ok) {
+    const error = new Error('ServiceM8 request failed')
+    error.statusCode = response.status
+    error.serviceM8Resource = path.startsWith('jobactivity') ? 'schedule entries' : path.startsWith('staff') ? 'staff records' : path.startsWith('company') ? 'customer records' : path.startsWith('job') ? 'job records' : 'schedule data'
+    throw error
+  }
+  const body = await response.json()
+  return Array.isArray(body) ? body : body ? [body] : []
+}
+
+async function postServiceM8(path, body, apiKey) {
+  const response = await fetch(`${API_ROOT}/${path}`, { method: 'POST', headers: { 'X-API-Key': apiKey, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  const result = await response.json().catch(() => ({}))
+  if (!response.ok || (result.errorCode !== undefined && Number(result.errorCode) !== 0)) { const error = new Error(result.message || 'ServiceM8 rejected the update.'); error.statusCode = response.ok ? 400 : response.status; throw error }
+  return { ...result, uuid: response.headers.get('x-record-uuid') || result.uuid }
+}
+
+async function deleteServiceM8(path, apiKey) {
+  const response = await fetch(`${API_ROOT}/${path}`, { method: 'DELETE', headers: { 'X-API-Key': apiKey, Accept: 'application/json' } })
+  const result = await response.json().catch(() => ({}))
+  if (!response.ok) { const error = new Error(result.message || 'ServiceM8 rejected the update.'); error.statusCode = response.status; throw error }
+  return result
+}
+
+async function readJson(req) {
+  let raw = ''
+  for await (const chunk of req) {
+    raw += chunk
+    if (raw.length > 100_000) throw new Error('Request is too large.')
+  }
+  try { return JSON.parse(raw || '{}') } catch { const error = new Error('Request body must be valid JSON.'); error.statusCode = 400; throw error }
+}
+
+function hasValidAccessCode(req, accessCode) {
+  const expected = Buffer.from(accessCode)
+  const supplied = Buffer.from(String(req.headers['x-scheduler-access-code'] || ''))
+  return expected.length === supplied.length && timingSafeEqual(expected, supplied)
+}
+
+function isUuid(value) { return /^[0-9a-f-]{36}$/i.test(value || '') }
+
+const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.heif', '.bmp', '.tif', '.tiff', '.avif'])
+
+function attachmentFileType(item) {
+  const mimeTypes = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp', 'image/heic': '.heic', 'image/heif': '.heif', 'image/bmp': '.bmp', 'image/tiff': '.tiff', 'image/avif': '.avif' }
+  for (const value of [item.file_type, item.attachment_name]) {
+    const text = String(value || '').toLowerCase().trim()
+    if (mimeTypes[text]) return mimeTypes[text]
+    const match = text.match(/\.([a-z0-9]+)(?:$|[?#])/)
+    const extension = match ? `.${match[1]}` : /^[a-z0-9]+$/.test(text) ? `.${text}` : ''
+    if (imageExtensions.has(extension)) return extension
+  }
+  return ''
+}
+
+function isImageAttachment(item) {
+  if (imageExtensions.has(attachmentFileType(item))) return true
+  return /photo|image/i.test(`${item.attachment_source || ''} ${item.class_name || ''}`)
+}
+
+
+function safeAttachmentMime(fileType, fallback) {
+  const value = String(fileType || '').toLowerCase()
+  if (/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(value) && !value.includes('svg')) return value
+  const extensions = { pdf: 'application/pdf', '.pdf': 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', txt: 'text/plain', csv: 'text/csv' }
+  return extensions[value] || extensions[value.replace(/^\./, '')] || (fallback && !fallback.includes('svg') ? fallback : 'application/octet-stream')
+}
+
+function imageContentType(fileType) {
+  const types = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic', '.heif': 'image/heif', '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff', '.avif': 'image/avif' }
+  return types[String(fileType || '').toLowerCase()] || 'application/octet-stream'
+}
+
+async function mapLimit(items, limit, fn) {
+  const output = []
+  let next = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++
+      output[index] = await fn(items[index])
+    }
+  })
+  await Promise.all(workers)
+  return output
+}

@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: alectrifix-scheduler-test
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: APP_USERNAME
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: SERVICEM8_API_KEY
+        sync: false
+      - key: SCHEDULER_ACCESS_CODE
+        sync: false
+      - key: SERVICEM8_WRITES_ENABLED
+        value: "false"
+      - key: ICLOUD_CALENDAR_ICS_URL
+        sync: false
+      - key: ICLOUD_CALENDAR_ACCESS_CODE
+        sync: false
