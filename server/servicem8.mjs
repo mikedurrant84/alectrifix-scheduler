@@ -415,7 +415,7 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           if (!/^\d{4}-\d{2}-\d{2}$/.test(from || '') || !/^\d{4}-\d{2}-\d{2}$/.test(to || '') || from > to) {
             res.statusCode = 400; res.end(JSON.stringify({ error: 'A valid date range is required.' })); return
           }
-          const activityFilter = `active eq 1 and activity_was_scheduled eq '1' and start_date gt '${from} 00:00:00' and start_date lt '${to} 23:59:59'`
+          const activityFilter = `activity_was_scheduled eq '1' and start_date gt '${from} 00:00:00' and start_date lt '${to} 23:59:59'`
           const [activities, staffRecords] = await Promise.all([
             getList('jobactivity.json', activityFilter, apiKey),
             getList('staff.json', 'active eq 1', apiKey)
