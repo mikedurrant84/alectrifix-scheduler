@@ -13,13 +13,5 @@ services:
         sync: false
       - key: APP_PASSWORD
         sync: false
-      - key: SERVICEM8_API_KEY
-        sync: false
-      - key: SCHEDULER_ACCESS_CODE
-        sync: false
       - key: SERVICEM8_WRITES_ENABLED
         value: "false"
-      - key: ICLOUD_CALENDAR_ICS_URL
-        sync: false
-      - key: ICLOUD_CALENDAR_ACCESS_CODE
-        sync: false
