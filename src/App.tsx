@@ -1,5 +1,5 @@
 import { Component, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
-import type { PointerEvent as ReactPointerEvent } from 'react'
+import type { PointerEvent as ReactPointerEvent, TouchEvent as ReactTouchEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowLeft, ArrowRight, Bell, CalendarDays, Check, ChevronDown, Clock3, Download, FileText, MapPin, Menu, MoreHorizontal, Phone, Plus, Search, SlidersHorizontal, Users, X } from 'lucide-react'
 import { demoSchedulerApi, type Job, type JobStatus, type Staff } from './services/schedulerApi'
@@ -480,7 +480,7 @@ class SchedulerErrorBoundary extends Component<{ children: ReactNode }, Boundary
 export default function App() { return <SchedulerErrorBoundary><SchedulerApp /></SchedulerErrorBoundary> }
 
 type DispatchPreview = { start: number; duration: number; targetStaffId: string; left: number; top: number; width: number }
-type DispatchPointerSession = { pointerId: number; startX: number; startY: number; startMinutes: number; duration: number; mode: 'move'|'resize'; active: boolean; element: HTMLDivElement; laneWidth: number }
+type DispatchPointerSession = { pointerId: number; startX: number; startY: number; startMinutes: number; duration: number; mode: 'move'|'resize'; active: boolean; capture: boolean; element: HTMLDivElement; laneWidth: number }
 function DispatchJob({ job, sourceStaffId, editable, onClick, onPropose }: { job: Job; sourceStaffId: string; editable: boolean; onClick: () => void; onPropose: (change: PendingScheduleChange) => void }) {
   const [preview, setPreview] = useState<DispatchPreview | null>(null)
   const previewRef = useRef<DispatchPreview | null>(null)
@@ -490,18 +490,19 @@ function DispatchJob({ job, sourceStaffId, editable, onClick, onPropose }: { job
   const setCurrentPreview = (value: DispatchPreview | null) => { previewRef.current = value; setPreview(value) }
   const clearTimer = () => { if (timerRef.current !== null) { window.clearTimeout(timerRef.current); timerRef.current = null } }
   const pointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!editable || event.isPrimary === false || (event.pointerType === 'mouse' && event.button !== 0)) return
+    if (!editable || event.isPrimary === false || event.pointerType === 'touch' || (event.pointerType === 'mouse' && event.button !== 0)) return
+    const isTouchFallback = String(event.pointerType) === 'touch-fallback'
     const sourceLane = [...document.querySelectorAll<HTMLElement>('.dispatch-lane[data-staff-id]')].find(lane => lane.dataset.staffId === sourceStaffId)
     if (!sourceLane) return
     const mode = (event.target as HTMLElement).closest('.dispatch-resize-handle') ? 'resize' : 'move'
-    const session: DispatchPointerSession = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, startMinutes: minutes(job.start), duration: job.duration, mode, active: false, element: event.currentTarget, laneWidth: sourceLane.getBoundingClientRect().width }
+    const session: DispatchPointerSession = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, startMinutes: minutes(job.start), duration: job.duration, mode, active: false, capture: !isTouchFallback, element: event.currentTarget, laneWidth: sourceLane.getBoundingClientRect().width }
     sessionRef.current = session
     skipClickRef.current = false
     timerRef.current = window.setTimeout(() => {
       if (sessionRef.current !== session) return
       session.active = true
       skipClickRef.current = true
-      try { session.element.setPointerCapture(session.pointerId) } catch {}
+      if (session.capture) try { session.element.setPointerCapture(session.pointerId) } catch {}
       const rect = sourceLane.getBoundingClientRect()
       const visibleDuration = Math.max(15, Math.min(job.duration, 1020 - session.startMinutes))
       setCurrentPreview({ start: session.startMinutes, duration: job.duration, targetStaffId: sourceStaffId, left: rect.left + (session.startMinutes - 420) / 600 * rect.width, top: rect.top + 12, width: visibleDuration / 600 * rect.width })
@@ -533,7 +534,7 @@ function DispatchJob({ job, sourceStaffId, editable, onClick, onPropose }: { job
     if (!session.active) return
     const next = previewRef.current
     setCurrentPreview(null)
-    try { if (session.element.hasPointerCapture(session.pointerId)) session.element.releasePointerCapture(session.pointerId) } catch {}
+    if (session.capture) try { if (session.element.hasPointerCapture(session.pointerId)) session.element.releasePointerCapture(session.pointerId) } catch {}
     window.setTimeout(() => { skipClickRef.current = false }, 0)
     if (!next) return
     const currentStaffIds = assignedStaff(job)
@@ -546,10 +547,17 @@ function DispatchJob({ job, sourceStaffId, editable, onClick, onPropose }: { job
     if (updated.start !== job.start || updated.duration !== job.duration || staffIds.join('|') !== currentStaffIds.join('|')) onPropose({ original: job, updated })
   }
   const cancelPointer = () => { clearTimer(); sessionRef.current = null; skipClickRef.current = false; setCurrentPreview(null) }
+  type TouchPoint = { identifier: number; clientX: number; clientY: number }
+  const touchPointer = (touch: TouchPoint, target: EventTarget | null, currentTarget: HTMLDivElement, preventDefault: () => void = () => {}) => ({ pointerId: touch.identifier, pointerType: 'touch-fallback', isPrimary: true, button: 0, clientX: touch.clientX, clientY: touch.clientY, target: target as EventTarget, currentTarget, preventDefault }) as unknown as ReactPointerEvent<HTMLDivElement>
+  const touchStart = (event: ReactTouchEvent<HTMLDivElement>) => { if (event.touches.length !== 1) return; const touch = event.changedTouches[0]; if (touch) pointerDown(touchPointer(touch, event.target, event.currentTarget)) }
+  const changedTouch = (event: ReactTouchEvent<HTMLDivElement>) => { const id = sessionRef.current?.pointerId; for (let index = 0; index < event.changedTouches.length; index++) { const touch = event.changedTouches[index]; if (touch.identifier === id) return touch } return null }
+  const touchMove = (event: ReactTouchEvent<HTMLDivElement>) => { const touch = changedTouch(event); if (touch) pointerMove(touchPointer(touch, event.target, event.currentTarget, () => event.preventDefault())) }
+  const touchEnd = (event: ReactTouchEvent<HTMLDivElement>) => { const touch = changedTouch(event); if (touch) pointerUp(touchPointer(touch, event.target, event.currentTarget)) }
+  const touchCancel = (event: ReactTouchEvent<HTMLDivElement>) => { if (changedTouch(event)) cancelPointer() }
   const start = minutes(job.start)
   const shownDuration = Math.max(15, Math.min(job.duration, 1020 - start))
   return <>
-    <div role="button" tabIndex={0} aria-label={`${job.customer}, ${job.title}, ${job.start}, ${job.duration} minutes. ${editable ? 'Press and hold to move; use the right handle to resize.' : 'Open job details.'}`} title={editable ? 'Press and hold to move · hold the right handle to resize' : 'Open job details'} className={`dispatch-job dispatch-job-${job.status.toLowerCase().replace(/\s+/g,'-')}${preview?' is-dragging':''}`} style={{left:`${(start-420)/600*100}%`,width:`${Math.max(shownDuration/600*100,3)}%`,background:dispatchStatusColor(job.status,job.color)}} onClick={()=>{if(skipClickRef.current){skipClickRef.current=false;return}onClick()}} onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();onClick()}}} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={cancelPointer} onContextMenu={event=>event.preventDefault()}>
+    <div role="button" tabIndex={0} aria-label={`${job.customer}, ${job.title}, ${job.start}, ${job.duration} minutes. ${editable ? 'Press and hold to move; use the right handle to resize.' : 'Open job details.'}`} title={editable ? 'Press and hold to move · hold the right handle to resize' : 'Open job details'} className={`dispatch-job dispatch-job-${job.status.toLowerCase().replace(/\s+/g,'-')}${preview?' is-dragging':''}`} style={{left:`${(start-420)/600*100}%`,width:`${Math.max(shownDuration/600*100,3)}%`,background:dispatchStatusColor(job.status,job.color)}} onClick={()=>{if(skipClickRef.current){skipClickRef.current=false;return}onClick()}} onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();onClick()}}} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={cancelPointer} onTouchStart={touchStart} onTouchMove={touchMove} onTouchEnd={touchEnd} onTouchCancel={touchCancel} onContextMenu={event=>event.preventDefault()}>
       <b>{job.customer}</b><span>{job.start} · {job.title}</span>{job.jobNumber&&<span className="dispatch-job-number">{job.jobNumber}</span>}<span className="dispatch-job-duration">{Math.floor(job.duration/60)}h{job.duration%60?` ${job.duration%60}m`:''}</span><i className="dispatch-resize-handle" aria-hidden="true"/>
     </div>
     {preview&&createPortal(<div className="dispatch-drag-preview" style={{left:preview.left,top:preview.top,width:preview.width}}><b>{job.customer}</b><span>{timeLabel(preview.start)} · {job.title}</span></div>,document.body)}
