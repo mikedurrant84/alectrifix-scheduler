@@ -10,8 +10,8 @@ services:
       - key: NODE_VERSION
         value: 22
       - key: APP_USERNAME
-        sync: false
+        sync: miked
       - key: APP_PASSWORD
-        sync: false
+        sync: 123
       - key: SERVICEM8_WRITES_ENABLED
         value: "false"
