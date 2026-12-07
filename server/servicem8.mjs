@@ -309,9 +309,10 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
         try {
           const jobUuid = decodeURIComponent(new URL(req.url, 'http://localhost').pathname.replace(/^\//, ''))
           if (!isUuid(jobUuid)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'A valid job reference is required.' })); return }
-          const [activities, staffRecords] = await Promise.all([
+          const [activities, staffRecords, jobRecords] = await Promise.all([
             getList('jobactivity.json', `job_uuid eq '${jobUuid}'`, apiKey),
-            getList('staff.json', null, apiKey)
+            getList('staff.json', null, apiKey),
+            getList('job.json', `uuid eq '${jobUuid}'`, apiKey)
           ])
           const staffById = new Map(staffRecords.map(person => [person.uuid, [person.first, person.last].filter(Boolean).join(' ') || 'Staff member']))
           const minutesByStaff = new Map()
@@ -325,7 +326,9 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
             minutesByStaff.set(activity.staff_uuid, (minutesByStaff.get(activity.staff_uuid) || 0) + minutes)
           }
           const rows = [...minutesByStaff.entries()].map(([staffUuid, minutes]) => ({ staffUuid, staffName: staffById.get(staffUuid) || 'Former staff member', minutes })).sort((a, b) => b.minutes - a.minutes)
-          res.end(JSON.stringify({ rows }))
+          const rawQuotedPrice = jobRecords[0]?.total_invoice_amount
+          const quotedPrice = rawQuotedPrice !== undefined && rawQuotedPrice !== null && String(rawQuotedPrice).trim() !== '' ? String(rawQuotedPrice) : null
+          res.end(JSON.stringify({ rows, quotedPrice }))
         } catch (error) {
           const status = Number(error?.statusCode) || 502
           res.statusCode = status
