@@ -12,7 +12,7 @@ type PersonalCalendarEvent = { id: string; title: string; start: string; end: st
 const baseDate = new Date()
 const dateAt = (offset: number) => { const d = new Date(baseDate); d.setDate(d.getDate() + offset); return d }
 const dayKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
-const fmtDay = (d: Date, opts: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-GB', opts).format(d)
+const fmtDay = (d: Date, opts: Intl.DateTimeFormatOptions) => Number.isFinite(d.getTime()) ? new Intl.DateTimeFormat('en-GB', opts).format(d) : 'Date unavailable'
 const fmtTimestamp = (value: string) => { const date = new Date(value.replace(' ', 'T')); return Number.isNaN(date.getTime()) ? value : date.toLocaleString('en-GB') }
 const assignedStaff = (job: Job) => job.staffIds ?? (job.staffId ? [job.staffId] : [])
 const minutes = (time: string) => { const [h,m] = time.split(':').map(Number); return h*60+m }

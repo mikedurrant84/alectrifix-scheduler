@@ -424,7 +424,10 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
             const wasScheduled = String(a.activity_was_scheduled) === '1'
             const isActive = String(a.active) === '1'
             const wasRecorded = String(a.activity_was_recorded) === '1'
-            return wasScheduled && (isActive || wasRecorded) && typeof a.start_date === 'string' && typeof a.end_date === 'string'
+            if (!wasScheduled || (!isActive && !wasRecorded) || typeof a.start_date !== 'string' || typeof a.end_date !== 'string') return false
+            const start = new Date(a.start_date.replace(' ', 'T'))
+            const end = new Date(a.end_date.replace(' ', 'T'))
+            return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(a.start_date) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(a.end_date) && Number.isFinite(start.getTime()) && Number.isFinite(end.getTime()) && end > start
           })
           const jobUuids = [...new Set(scheduled.map(a => a.job_uuid).filter(Boolean))]
           const jobs = await mapLimit(jobUuids, 8, async uuid => (await getList(`job/${encodeURIComponent(uuid)}.json`, null, apiKey))[0]).then(rows => rows.filter(Boolean))
@@ -501,7 +504,7 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
               address: job.job_address || '',
               postcode: job.geo_postcode || '',
               staffIds: [],
-              date: job.date || from,
+              date: isValidDateKey(job.date) ? job.date : from,
               start: '',
               duration: 0,
               status: 'Unallocated',
@@ -571,6 +574,11 @@ function hasValidAccessCode(req, accessCode) {
 }
 
 function isUuid(value) { return /^[0-9a-f-]{36}$/i.test(value || '') }
+function isValidDateKey(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const date = new Date(`${value}T00:00:00Z`)
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
 
 const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.heif', '.bmp', '.tif', '.tiff', '.avif'])
 
