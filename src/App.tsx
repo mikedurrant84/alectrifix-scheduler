@@ -237,8 +237,8 @@ function SchedulerApp() {
     try {
       const response = await fetch('/api/servicem8/config')
       const result = await response.json() as { configured: boolean; writesEnabled?: boolean }
-      if (!result.configured) { setConnectionMessage('Set SERVICEM8_API_KEY and SCHEDULER_ACCESS_CODE in .env.local, restart the app, then connect. Keep both values private.'); return }
-      const accessCode = window.prompt('Enter the local scheduler access code from .env.local')
+      if (!result.configured) { setConnectionMessage('ServiceM8 is not configured on the app server yet. Add its API key and scheduler access code in the server’s private environment, then try again. Keep both values private.'); return }
+      const accessCode = window.prompt('Enter the scheduler access code configured for this app.')
       if (!accessCode) return
       setConnectionCode(accessCode)
       setLiveWritesEnabled(Boolean(result.writesEnabled))
