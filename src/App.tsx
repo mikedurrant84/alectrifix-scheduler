@@ -395,13 +395,13 @@ function SchedulerApp() {
   </div>
 }
 
-type BoundaryState = { failed: boolean }
+type BoundaryState = { failed: boolean; message: string }
 class SchedulerErrorBoundary extends Component<{ children: ReactNode }, BoundaryState> {
-  state: BoundaryState = { failed: false }
-  static getDerivedStateFromError(): BoundaryState { return { failed: true } }
+  state: BoundaryState = { failed: false, message: '' }
+  static getDerivedStateFromError(error: Error): BoundaryState { return { failed: true, message: error.message || error.name || 'Unknown rendering error' } }
   componentDidCatch(error: Error, info: ErrorInfo) { console.error('Alectrifix scheduler render error', error, info.componentStack) }
   render() {
-    if (this.state.failed) return <main className="scheduler-error"><h1>The schedule hit a problem</h1><p>Your data has not been cleared. Refresh the page to reopen the scheduler.</p><button className="primary-btn" onClick={() => window.location.reload()}>Refresh schedule</button></main>
+    if (this.state.failed) return <main className="scheduler-error"><h1>The schedule hit a problem</h1><p>Your data has not been cleared. Refresh the page to reopen the scheduler.</p>{this.state.message&&<p className="scheduler-error-detail">Diagnostic: {this.state.message}</p>}<button className="primary-btn" onClick={() => window.location.reload()}>Refresh schedule</button></main>
     return this.props.children
   }
 }
