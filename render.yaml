@@ -12,6 +12,6 @@ services:
       - key: APP_USERNAME
         sync: miked
       - key: APP_PASSWORD
-        sync: 123
+        sync: mjd123456789alphabet
       - key: SERVICEM8_WRITES_ENABLED
         value: "false"
