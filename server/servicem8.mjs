@@ -309,10 +309,11 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
         try {
           const jobUuid = decodeURIComponent(new URL(req.url, 'http://localhost').pathname.replace(/^\//, ''))
           if (!isUuid(jobUuid)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'A valid job reference is required.' })); return }
-          const [activities, staffRecords, jobRecords] = await Promise.all([
+          const [activities, staffRecords, jobRecords, attachmentRecords] = await Promise.all([
             getList('jobactivity.json', `job_uuid eq '${jobUuid}'`, apiKey),
             getList('staff.json', null, apiKey),
-            getList('job.json', `uuid eq '${jobUuid}'`, apiKey)
+            getList('job.json', `uuid eq '${jobUuid}'`, apiKey),
+            getList('attachment.json', `active eq 1 and related_object_uuid eq '${jobUuid}'`, apiKey)
           ])
           const staffById = new Map(staffRecords.map(person => [person.uuid, [person.first, person.last].filter(Boolean).join(' ') || 'Staff member']))
           const minutesByStaff = new Map()
@@ -339,9 +340,14 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
             minutesByStaff.set(activity.staff_uuid, (minutesByStaff.get(activity.staff_uuid) || 0) + minutes)
           }
           const rows = [...minutesByStaff.entries()].map(([staffUuid, minutes]) => ({ staffUuid, staffName: staffById.get(staffUuid) || 'Former staff member', minutes })).sort((a, b) => b.minutes - a.minutes)
+          const supplierInvoices = attachmentRecords
+            .filter(item => String(item.related_object || '').toLowerCase() === 'job' && item.related_object_uuid === jobUuid)
+            .map(parseSupplierInvoiceAttachment)
+            .filter(Boolean)
+            .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
           const rawQuotedPrice = jobRecords[0]?.total_invoice_amount
           const quotedPrice = rawQuotedPrice !== undefined && rawQuotedPrice !== null && String(rawQuotedPrice).trim() !== '' ? String(rawQuotedPrice) : null
-          res.end(JSON.stringify({ rows, visits, quotedPrice }))
+          res.end(JSON.stringify({ rows, visits, supplierInvoices, quotedPrice }))
         } catch (error) {
           const status = Number(error?.statusCode) || 502
           res.statusCode = status
@@ -626,6 +632,37 @@ function isValidDateKey(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
   const date = new Date(`${value}T00:00:00Z`)
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
+
+function parseSupplierInvoiceAttachment(attachment) {
+  const rawInfo = attachment.extracted_info || attachment.metadata || ''
+  let info = rawInfo
+  if (typeof rawInfo === 'string') {
+    try { info = JSON.parse(rawInfo) } catch { info = rawInfo }
+  }
+  const fields = []
+  const collect = (value, key = '') => {
+    if (value && typeof value === 'object') {
+      for (const [childKey, childValue] of Object.entries(value)) collect(childValue, key ? `${key}.${childKey}` : childKey)
+    } else if (value !== null && value !== undefined && String(value).trim()) fields.push([String(key).toLowerCase().replace(/[^a-z0-9]/g, ''), String(value).trim()])
+  }
+  collect(info)
+  const byKeys = keys => fields.find(([key]) => keys.some(candidate => key === candidate || key.endsWith(candidate)))?.[1] || null
+  const textInfo = typeof info === 'string' ? info : ''
+  const fromText = (pattern) => textInfo.match(pattern)?.[1]?.trim() || null
+  const supplier = byKeys(['supplier', 'suppliername', 'vendor', 'vendorname', 'merchant']) || fromText(/(?:supplier|vendor|merchant)\s*[:=-]\s*([^\n;,]+)/i)
+  const amountDue = byKeys(['amountdue', 'totaldue', 'invoicetotal', 'totalamountdue', 'grandtotal', 'total']) || fromText(/(?:amount\s*due|total\s*due|invoice\s*total|grand\s*total)\s*[:=-]\s*([£$€]?\s*[\d,]+(?:\.\d{1,2})?)/i)
+  const invoiceNumber = byKeys(['invoicenumber', 'invoiceno', 'invoiceid', 'reference']) || fromText(/invoice\s*(?:number|no\.?|#)\s*[:=-]\s*([^\n;,]+)/i)
+  const source = `${attachment.attachment_source || ''} ${attachment.class_name || ''} ${attachment.tags || ''}`.toLowerCase()
+  if (!/supplier|purchase/.test(source) && !supplier) return null
+  return {
+    uuid: attachment.uuid,
+    supplier: supplier || null,
+    amountDue: amountDue || null,
+    invoiceNumber: invoiceNumber || null,
+    timestamp: attachment.timestamp || attachment.edit_date || null,
+    name: attachment.attachment_name || 'Supplier invoice'
+  }
 }
 
 const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.heif', '.bmp', '.tif', '.tiff', '.avif'])
