@@ -345,8 +345,21 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           const invoiceCandidates = attachmentRecords.filter(item => String(item.related_object || '').toLowerCase() === 'job' && item.related_object_uuid === jobUuid && String(item.file_type || '').toLowerCase() === '.pdf')
           const supplierInvoices = (await mapLimit(invoiceCandidates, 2, async item => {
             const fromMetadata = parseSupplierInvoiceAttachment(item)
-            if (fromMetadata) return fromMetadata
-            return extractSupplierInvoiceFromPdf(item, jobNumber, apiKey)
+            if (fromMetadata?.netAmount && fromMetadata.vatStatus !== 'unknown') return fromMetadata
+            const fromPdf = await extractSupplierInvoiceFromPdf(item, jobNumber, apiKey)
+            if (!fromMetadata) return fromPdf
+            if (!fromPdf) return fromMetadata
+            return {
+              ...fromMetadata,
+              ...fromPdf,
+              supplier: fromMetadata.supplier || fromPdf.supplier,
+              invoiceNumber: fromMetadata.invoiceNumber || fromPdf.invoiceNumber,
+              netAmount: fromPdf.netAmount || fromMetadata.netAmount,
+              vatAmount: fromPdf.vatAmount || fromMetadata.vatAmount,
+              invoiceTotal: fromPdf.invoiceTotal || fromMetadata.invoiceTotal,
+              amountDue: fromPdf.invoiceTotal || fromMetadata.amountDue || fromPdf.amountDue,
+              vatStatus: fromPdf.vatStatus !== 'unknown' ? fromPdf.vatStatus : fromMetadata.vatStatus || 'unknown'
+            }
           })).filter(Boolean).sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
           const rawQuotedPrice = jobRecords[0]?.total_invoice_amount
           const quotedPrice = rawQuotedPrice !== undefined && rawQuotedPrice !== null && String(rawQuotedPrice).trim() !== '' ? String(rawQuotedPrice) : null
@@ -677,17 +690,38 @@ function parseSupplierInvoiceText(attachment, rawText, jobNumber) {
     || text.match(/(?:supplier|vendor|merchant)\s*[:=-]\s*([A-Z0-9][^,;]{2,60})/i)?.[1]?.trim()
     || null
   const invoiceNumber = attachment.attachment_name || text.match(/invoice\s*(?:no\.?|number|#)\s*[:=]?\s*([A-Z0-9][A-Z0-9-]{1,20}(?:\s*[−–-]\s*[A-Z0-9-]{1,20})?)/i)?.[1]?.trim() || null
-  const explicitAmount = [...text.matchAll(/(?:amount\s*due|total\s*due|grand\s*total|invoice\s*total|balance\s*due)\s*[:=]?\s*(?:GBP\s*|£\s*)?([\d,]+\.\d{2})/ig)].at(-1)?.[1]
+  const explicitNet = [...text.matchAll(/(?:goods\s+net|net\s+goods|net\s+(?:amount|total)|sub\s*total|subtotal|total\s*(?:excluding|excl\.?|ex)\s*vat)\s*[:=]?\s*(?:GBP\s*|£\s*)?([\d,]+\.\d{2})/ig)].at(-1)?.[1] || null
+  const explicitTotal = [...text.matchAll(/(?:amount\s+due|total\s+due|grand\s+total|invoice\s+total|balance\s+due|document\s+total|total\s+(?:including|inc)\s+vat)\s*[:=]?\s*(?:GBP\s*|£\s*)?([\d,]+\.\d{2})/ig)].at(-1)?.[1] || null
   const totalPosition = text.toUpperCase().lastIndexOf('TOTAL')
   const totalTail = totalPosition >= 0 ? text.slice(totalPosition) : ''
   const totalValues = [...totalTail.matchAll(/(?:£\s*)?([\d,]+\.\d{2})/g)].map(match => match[1])
   const fallbackTotal = totalValues.reduce((largest, value) => Number(value.replace(/,/g, '')) > Number(String(largest || '0').replace(/,/g, '')) ? value : largest, null)
-  const amountDue = explicitAmount || fallbackTotal || null
-  if (!supplier && !amountDue) return null
+  const invoiceTotal = explicitTotal || fallbackTotal
+  const explicitVat = text.match(/(?:vat|v\.?a\.?t\.?|tax)\s+(?:amount|total)\s*[:=]\s*(?:GBP\s*|£\s*)?([\d,]+\.\d{2})/i)?.[1]
+    || text.match(/(?:vat|v\.?a\.?t\.?|tax)\s*[:=]\s*(?:GBP\s*|£\s*)?([\d,]+\.\d{2})/i)?.[1]
+    || null
+  const asNumber = value => value ? Number(String(value).replace(/,/g, '')) : Number.NaN
+  const exclusiveVatTerms = /(?:\bex\s*vat\b|\bexcluding\s+vat\b|\bexclusive\s+of\s+vat\b|\bvat\s+(?:excluded|exclusive|to be added)\b|\bplus\s+vat\b)/i.test(text)
+  let vatAmount = explicitVat
+  if (!vatAmount && explicitNet && invoiceTotal && /\bvat\b|v\.?a\.?t\.?/i.test(text)) {
+    const difference = asNumber(invoiceTotal) - asNumber(explicitNet)
+    if (difference > 0) vatAmount = difference.toFixed(2)
+  }
+  let netAmount = explicitNet
+  if (!netAmount && vatAmount && invoiceTotal && asNumber(invoiceTotal) > asNumber(vatAmount)) {
+    netAmount = (asNumber(invoiceTotal) - asNumber(vatAmount)).toFixed(2)
+  }
+  if (!netAmount && exclusiveVatTerms) netAmount = invoiceTotal
+  const vatStatus = vatAmount && asNumber(vatAmount) > 0 ? 'included' : exclusiveVatTerms ? 'exclusive' : 'unknown'
+  if (!supplier && !invoiceTotal && !netAmount) return null
   return {
     uuid: attachment.uuid,
     supplier,
-    amountDue,
+    amountDue: invoiceTotal || netAmount,
+    netAmount,
+    vatAmount,
+    invoiceTotal: invoiceTotal || null,
+    vatStatus,
     invoiceNumber,
     timestamp: attachment.timestamp || attachment.edit_date || null,
     name: attachment.attachment_name || 'Supplier invoice'
@@ -709,16 +743,25 @@ function parseSupplierInvoiceAttachment(attachment) {
   collect(info)
   const byKeys = keys => fields.find(([key]) => keys.some(candidate => key === candidate || key.endsWith(candidate)))?.[1] || null
   const textInfo = typeof info === 'string' ? info : ''
-  const fromText = (pattern) => textInfo.match(pattern)?.[1]?.trim() || null
+  const fromText = pattern => textInfo.match(pattern)?.[1]?.trim() || null
   const supplier = byKeys(['supplier', 'suppliername', 'vendor', 'vendorname', 'merchant']) || fromText(/(?:supplier|vendor|merchant)\s*[:=-]\s*([^\n;,]+)/i)
-  const amountDue = byKeys(['amountdue', 'totaldue', 'invoicetotal', 'totalamountdue', 'grandtotal', 'total']) || fromText(/(?:amount\s*due|total\s*due|invoice\s*total|grand\s*total)\s*[:=-]\s*([£$€]?\s*[\d,]+(?:\.\d{1,2})?)/i)
+  const netAmount = byKeys(['goodsnet', 'netamount', 'nettotal', 'subtotalexvat', 'subtotal', 'totalexvat', 'amountbeforetax']) || fromText(/(?:goods\s+net|net\s+(?:amount|total)|sub\s*total|subtotal|total\s+ex\s*vat)\s*[:=-]?\s*([£$€]?\s*[\d,]+\.\d{2})/i)
+  const vatAmount = byKeys(['vatamount', 'totalvat', 'taxamount', 'totaltax']) || fromText(/(?:vat|tax)\s*(?:amount|total)?\s*[:=-]\s*([£$€]?\s*[\d,]+\.\d{2})/i)
+  const invoiceTotal = byKeys(['amountdue', 'totaldue', 'invoicetotal', 'totalamountdue', 'grandtotal', 'documenttotal', 'totalincludingvat', 'totalincvat']) || fromText(/(?:amount\s*due|total\s*due|invoice\s*total|grand\s*total|document\s*total)\s*[:=-]\s*([£$€]?\s*[\d,]+(?:\.\d{1,2})?)/i)
   const invoiceNumber = byKeys(['invoicenumber', 'invoiceno', 'invoiceid', 'reference']) || fromText(/invoice\s*(?:number|no\.?|#)\s*[:=-]\s*([^\n;,]+)/i)
   const source = `${attachment.attachment_source || ''} ${attachment.class_name || ''} ${attachment.tags || ''}`.toLowerCase()
   if (!/supplier|purchase/.test(source) && !supplier) return null
+  const exclusive = /(?:\bex\s*vat\b|\bexcluding\s+vat\b|\bexclusive\s+of\s+vat\b|\bvat\s+(?:excluded|exclusive|to be added)\b|\bplus\s+vat\b)/i.test(textInfo)
+  const vatStatus = vatAmount && Number(vatAmount.replace(/[^0-9.-]/g, '')) > 0 ? 'included' : exclusive ? 'exclusive' : 'unknown'
+  const effectiveNet = netAmount || (vatAmount && invoiceTotal ? (Number(invoiceTotal.replace(/[^0-9.-]/g, '')) - Number(vatAmount.replace(/[^0-9.-]/g, ''))).toFixed(2) : null) || (exclusive ? invoiceTotal : null)
   return {
     uuid: attachment.uuid,
     supplier: supplier || null,
-    amountDue: amountDue || null,
+    amountDue: invoiceTotal || effectiveNet,
+    netAmount: effectiveNet,
+    vatAmount: vatAmount || null,
+    invoiceTotal: invoiceTotal || null,
+    vatStatus,
     invoiceNumber: invoiceNumber || null,
     timestamp: attachment.timestamp || attachment.edit_date || null,
     name: attachment.attachment_name || 'Supplier invoice'
