@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto'
 import ICAL from 'ical.js'
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
 
 const API_ROOT = 'https://api.servicem8.com/api_1.0'
 
@@ -340,11 +341,13 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
             minutesByStaff.set(activity.staff_uuid, (minutesByStaff.get(activity.staff_uuid) || 0) + minutes)
           }
           const rows = [...minutesByStaff.entries()].map(([staffUuid, minutes]) => ({ staffUuid, staffName: staffById.get(staffUuid) || 'Former staff member', minutes })).sort((a, b) => b.minutes - a.minutes)
-          const supplierInvoices = attachmentRecords
-            .filter(item => String(item.related_object || '').toLowerCase() === 'job' && item.related_object_uuid === jobUuid)
-            .map(parseSupplierInvoiceAttachment)
-            .filter(Boolean)
-            .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
+          const jobNumber = String(jobRecords[0]?.generated_job_id || '')
+          const invoiceCandidates = attachmentRecords.filter(item => String(item.related_object || '').toLowerCase() === 'job' && item.related_object_uuid === jobUuid && String(item.file_type || '').toLowerCase() === '.pdf')
+          const supplierInvoices = (await mapLimit(invoiceCandidates, 2, async item => {
+            const fromMetadata = parseSupplierInvoiceAttachment(item)
+            if (fromMetadata) return fromMetadata
+            return extractSupplierInvoiceFromPdf(item, jobNumber, apiKey)
+          })).filter(Boolean).sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
           const rawQuotedPrice = jobRecords[0]?.total_invoice_amount
           const quotedPrice = rawQuotedPrice !== undefined && rawQuotedPrice !== null && String(rawQuotedPrice).trim() !== '' ? String(rawQuotedPrice) : null
           res.end(JSON.stringify({ rows, visits, supplierInvoices, quotedPrice }))
@@ -632,6 +635,60 @@ function isValidDateKey(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
   const date = new Date(`${value}T00:00:00Z`)
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
+
+async function extractSupplierInvoiceFromPdf(attachment, jobNumber, apiKey) {
+  try {
+    const fileResponse = await fetch(`${API_ROOT}/attachment/${encodeURIComponent(attachment.uuid)}.file`, { headers: { 'X-API-Key': apiKey }, redirect: 'manual' })
+    if (fileResponse.status !== 301 && fileResponse.status !== 302) return null
+    const location = fileResponse.headers.get('location')
+    if (!location || new URL(location).protocol !== 'https:') return null
+    const storageResponse = await fetch(location)
+    if (!storageResponse.ok || !storageResponse.body) return null
+    const advertisedSize = Number(storageResponse.headers.get('content-length') || 0)
+    if (advertisedSize > 15 * 1024 * 1024) return null
+    const bytes = new Uint8Array(await storageResponse.arrayBuffer())
+    if (!bytes.length || bytes.length > 15 * 1024 * 1024) return null
+    const document = await getDocument({ data: bytes, useSystemFonts: true, isEvalSupported: false }).promise
+    let text = ''
+    for (let pageNumber = 1; pageNumber <= Math.min(document.numPages, 25); pageNumber += 1) {
+      const page = await document.getPage(pageNumber)
+      const content = await page.getTextContent()
+      text += `${content.items.map(item => 'str' in item ? item.str : '').join(' ')}\n`
+    }
+    await document.destroy()
+    return parseSupplierInvoiceText(attachment, text, jobNumber)
+  } catch {
+    return null
+  }
+}
+
+function parseSupplierInvoiceText(attachment, rawText, jobNumber) {
+  const text = String(rawText || '').replace(/\s+/g, ' ').trim()
+  if (!/\binvoice\b/i.test(text)) return null
+  const referenceMatch = jobNumber && text.match(new RegExp(`(?:your\\s+order(?:\\s+(?:no|number))?|purchase\\s+order(?:\\s+(?:no|number))?|p\\.?o\\.?|order\\s+(?:no|number))[^A-Z0-9]{0,30}${jobNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i'))
+  const source = `${attachment.attachment_source || ''} ${attachment.class_name || ''} ${attachment.tags || ''}`.toLowerCase()
+  if (!referenceMatch && !/supplier|purchase/.test(source)) return null
+  const legalNames = [...text.matchAll(/\b([A-Z][A-Za-z0-9&'()., -]{2,70}\b(?:Ltd|Limited|PLC|LLP))\b/g)].map(match => match[1].trim())
+  const supplier = text.match(/(?:a trading name of|trading as)\s+([A-Z][A-Za-z0-9&'()., -]{2,70}\b(?:Ltd|Limited|PLC|LLP))/i)?.[1]?.trim()
+    || legalNames.reverse().find(name => !/alectrifix/i.test(name))
+    || text.match(/(?:supplier|vendor|merchant)\s*[:=-]\s*([A-Z0-9][^,;]{2,60})/i)?.[1]?.trim()
+    || null
+  const invoiceNumber = attachment.attachment_name || text.match(/invoice\s*(?:no\.?|number|#)\s*[:=]?\s*([A-Z0-9][A-Z0-9-]{1,20}(?:\s*[−–-]\s*[A-Z0-9-]{1,20})?)/i)?.[1]?.trim() || null
+  const explicitAmount = [...text.matchAll(/(?:amount\s*due|total\s*due|grand\s*total|invoice\s*total|balance\s*due)\s*[:=]?\s*(?:GBP\s*|£\s*)?([\d,]+\.\d{2})/ig)].at(-1)?.[1]
+  const totalPosition = text.toUpperCase().lastIndexOf('TOTAL')
+  const totalTail = totalPosition >= 0 ? text.slice(totalPosition) : ''
+  const totalValues = [...totalTail.matchAll(/(?:£\s*)?([\d,]+\.\d{2})/g)].map(match => match[1])
+  const amountDue = explicitAmount || totalValues.at(-1) || null
+  if (!supplier && !amountDue) return null
+  return {
+    uuid: attachment.uuid,
+    supplier,
+    amountDue,
+    invoiceNumber,
+    timestamp: attachment.timestamp || attachment.edit_date || null,
+    name: attachment.attachment_name || 'Supplier invoice'
+  }
 }
 
 function parseSupplierInvoiceAttachment(attachment) {
