@@ -666,9 +666,11 @@ async function extractSupplierInvoiceFromPdf(attachment, jobNumber, apiKey) {
 function parseSupplierInvoiceText(attachment, rawText, jobNumber) {
   const text = String(rawText || '').replace(/\s+/g, ' ').trim()
   if (!/\binvoice\b/i.test(text)) return null
-  const referenceMatch = jobNumber && text.match(new RegExp(`(?:your\\s+order(?:\\s+(?:no|number))?|purchase\\s+order(?:\\s+(?:no|number))?|p\\.?o\\.?|order\\s+(?:no|number))[^A-Z0-9]{0,30}${jobNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i'))
   const source = `${attachment.attachment_source || ''} ${attachment.class_name || ''} ${attachment.tags || ''}`.toLowerCase()
-  if (!referenceMatch && !/supplier|purchase/.test(source)) return null
+  const sourceType = String(attachment.attachment_source || '').trim().toLowerCase()
+  const appGeneratedQuoteOrInvoice = sourceType === 'quote' || sourceType === 'invoice'
+  const hasJobReference = Boolean(jobNumber && text.toLowerCase().includes(String(jobNumber).toLowerCase()))
+  if (appGeneratedQuoteOrInvoice || (!hasJobReference && !/supplier|purchase/.test(source))) return null
   const legalNames = [...text.matchAll(/\b([A-Z][A-Za-z0-9&'()., -]{2,70}\b(?:Ltd|Limited|PLC|LLP))\b/g)].map(match => match[1].trim())
   const supplier = text.match(/(?:a trading name of|trading as)\s+([A-Z][A-Za-z0-9&'()., -]{2,70}\b(?:Ltd|Limited|PLC|LLP))/i)?.[1]?.trim()
     || legalNames.reverse().find(name => !/alectrifix/i.test(name))
@@ -679,7 +681,8 @@ function parseSupplierInvoiceText(attachment, rawText, jobNumber) {
   const totalPosition = text.toUpperCase().lastIndexOf('TOTAL')
   const totalTail = totalPosition >= 0 ? text.slice(totalPosition) : ''
   const totalValues = [...totalTail.matchAll(/(?:£\s*)?([\d,]+\.\d{2})/g)].map(match => match[1])
-  const amountDue = explicitAmount || totalValues.at(-1) || null
+  const fallbackTotal = totalValues.reduce((largest, value) => Number(value.replace(/,/g, '')) > Number(String(largest || '0').replace(/,/g, '')) ? value : largest, null)
+  const amountDue = explicitAmount || fallbackTotal || null
   if (!supplier && !amountDue) return null
   return {
     uuid: attachment.uuid,
