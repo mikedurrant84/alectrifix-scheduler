@@ -318,7 +318,7 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           ])
           const staffById = new Map(staffRecords.map(person => [person.uuid, [person.first, person.last].filter(Boolean).join(' ') || 'Staff member']))
           const minutesByStaff = new Map()
-          const visits = activities.filter(activity => activity.staff_uuid && typeof activity.start_date === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date)).map(activity => {
+          const visits = activities.filter(activity => String(activity.activity_was_recorded) === '1' && activity.staff_uuid && typeof activity.start_date === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date)).map(activity => {
             const start = Date.parse(`${activity.start_date.replace(' ', 'T')}Z`)
             const validEnd = typeof activity.end_date === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.end_date)
             const end = validEnd ? Date.parse(`${activity.end_date.replace(' ', 'T')}Z`) : Number.NaN
