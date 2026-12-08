@@ -316,6 +316,19 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           ])
           const staffById = new Map(staffRecords.map(person => [person.uuid, [person.first, person.last].filter(Boolean).join(' ') || 'Staff member']))
           const minutesByStaff = new Map()
+          const visits = activities.filter(activity => activity.staff_uuid && typeof activity.start_date === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date)).map(activity => {
+            const start = Date.parse(`${activity.start_date.replace(' ', 'T')}Z`)
+            const validEnd = typeof activity.end_date === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.end_date)
+            const end = validEnd ? Date.parse(`${activity.end_date.replace(' ', 'T')}Z`) : Number.NaN
+            return {
+              id: activity.uuid || `${activity.staff_uuid}-${activity.start_date}`,
+              staffUuid: activity.staff_uuid,
+              staffName: staffById.get(activity.staff_uuid) || 'Former staff member',
+              startDate: activity.start_date,
+              endDate: validEnd ? activity.end_date : null,
+              minutes: Number.isFinite(start) && Number.isFinite(end) && end > start ? Math.round((end - start) / 60000) : null
+            }
+          }).sort((a, b) => b.startDate.localeCompare(a.startDate))
           for (const activity of activities) {
             if (String(activity.activity_was_recorded) !== '1' || !activity.staff_uuid || typeof activity.start_date !== 'string' || typeof activity.end_date !== 'string') continue
             if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date) || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.end_date)) continue
@@ -328,7 +341,7 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           const rows = [...minutesByStaff.entries()].map(([staffUuid, minutes]) => ({ staffUuid, staffName: staffById.get(staffUuid) || 'Former staff member', minutes })).sort((a, b) => b.minutes - a.minutes)
           const rawQuotedPrice = jobRecords[0]?.total_invoice_amount
           const quotedPrice = rawQuotedPrice !== undefined && rawQuotedPrice !== null && String(rawQuotedPrice).trim() !== '' ? String(rawQuotedPrice) : null
-          res.end(JSON.stringify({ rows, quotedPrice }))
+          res.end(JSON.stringify({ rows, visits, quotedPrice }))
         } catch (error) {
           const status = Number(error?.statusCode) || 502
           res.statusCode = status
