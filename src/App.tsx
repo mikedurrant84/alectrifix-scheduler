@@ -434,7 +434,7 @@ function SchedulerApp() {
 
 function JobCostings({ job, connection, connectionCode, staff }: { job: Job; connection: 'demo'|'live'; connectionCode: string; staff: Staff[] }) {
   type MiscCost = { id: string; amount: number }
-  type CostAdjustments = { includedInvoiceUuids: string[]; miscCosts: MiscCost[] }
+  type CostAdjustments = { includedInvoiceUuids: string[]; miscCosts: MiscCost[]; materialMarkup?: string }
   const storageKey = `alectrifix-costings-adjustments-v1-${job.serviceM8JobUuid || job.id}`
   const [rows, setRows] = useState<JobCostingRow[]>([])
   const [visits, setVisits] = useState<JobVisit[]>([])
@@ -479,8 +479,14 @@ function JobCostings({ job, connection, connectionCode, staff }: { job: Job; con
   const currency = (amount: number) => amount.toLocaleString('en-GB', { style: 'currency', currency: 'GBP' })
   const invoiceAmount = (invoice: SupplierInvoice) => invoice.amountDue ? Number.parseFloat(invoice.amountDue.replace(/[^0-9.-]/g, '')) : Number.NaN
   const includedInvoices = supplierInvoices.filter(invoice => adjustments.includedInvoiceUuids.includes(invoice.uuid))
-  const materialsTotal = includedInvoices.reduce((total, invoice) => total + (Number.isFinite(invoiceAmount(invoice)) ? invoiceAmount(invoice) : 0), 0)
+  const materialsCost = includedInvoices.reduce((total, invoice) => total + (Number.isFinite(invoiceAmount(invoice)) ? invoiceAmount(invoice) : 0), 0)
+  const materialMarkupRate = ['0', '5', '10', '20'].includes(adjustments.materialMarkup || '0') ? Number(adjustments.materialMarkup || '0') : 0
+  const materialMarkupAmount = materialsCost * materialMarkupRate / 100
+  const materialsTotal = materialsCost + materialMarkupAmount
   const miscTotal = adjustments.miscCosts.reduce((total, cost) => total + cost.amount, 0)
+  const totalExVat = labourTotal + materialsTotal + miscTotal
+  const vatAmount = (labourTotal + materialsTotal) * 0.2
+  const totalIncVat = totalExVat + vatAmount
   const quotedAmount = quotedPrice === null ? Number.NaN : Number.parseFloat(quotedPrice)
   const addInvoice = (uuid: string) => setAdjustments(current => current.includedInvoiceUuids.includes(uuid) ? current : { ...current, includedInvoiceUuids: [...current.includedInvoiceUuids, uuid] })
   const removeInvoice = (uuid: string) => setAdjustments(current => ({ ...current, includedInvoiceUuids: current.includedInvoiceUuids.filter(id => id !== uuid) }))
@@ -498,7 +504,8 @@ function JobCostings({ job, connection, connectionCode, staff }: { job: Job; con
     <div className="costings-rate-field"><span>£</span><input id="costings-hourly-rate" type="number" min="0" step="0.01" inputMode="decimal" placeholder="0.00" value={hourlyRate} onChange={event => setHourlyRate(event.target.value)}/><small>per hour</small></div>
     {rows.length ? <div className="costings-list">{rows.map(row => { const multiplier = multipliers[row.staffUuid] || '1'; return <div className="costings-row" key={row.staffUuid}><div className="costings-person"><span>{row.staffName || staff.find(person => person.id === row.staffUuid)?.name || 'Staff member'}</span><b>{currency(costFor(row))}</b></div><div className="costings-hours"><span>{formatHours(row.minutes)}</span><label className="costings-multiplier-label" htmlFor={`costings-multiplier-${row.staffUuid}`}>Multiplier</label><select id={`costings-multiplier-${row.staffUuid}`} aria-label={`Multiplier for ${row.staffName}`} value={multiplier} onChange={event => setMultipliers(current => ({ ...current, [row.staffUuid]: event.target.value }))}><option value="0.5">0.5x</option><option value="0.7">0.7x</option><option value="0.9">0.9x</option><option value="1">1x</option></select></div></div> })}</div> : <p className="notes">No recorded hours found for this job yet.</p>}
     <div className="costings-total"><span>Labour Total · {formatHours(totalMinutes)}</span><b>{currency(labourTotal)}</b></div>
-    <div className="costings-total costings-subtotal"><span>Materials Total</span><b>{currency(materialsTotal)}</b></div>
+    <div className="costings-total costings-subtotal"><span>Materials Total (with markup)</span><b>{currency(materialsTotal)}</b></div>
+    <div className="costings-markup-row"><label htmlFor="costings-material-markup">Material Markup</label><select id="costings-material-markup" value={adjustments.materialMarkup || '0'} onChange={event => setAdjustments(current => ({ ...current, materialMarkup: event.target.value }))}><option value="0">Cost</option><option value="5">5%</option><option value="10">10%</option><option value="20">20%</option></select><span>{materialMarkupAmount > 0 ? `+${currency(materialMarkupAmount)}` : 'No markup'}</span></div>
     <section className="costings-supplier-invoices"><h3>Supplier invoices</h3>{supplierInvoices.length ? <div className="costings-supplier-list">{supplierInvoices.map(invoice => {
       const included = adjustments.includedInvoiceUuids.includes(invoice.uuid)
       const amount = invoiceAmount(invoice)
@@ -506,7 +513,9 @@ function JobCostings({ job, connection, connectionCode, staff }: { job: Job; con
       return <div className={`costings-supplier-row${included ? ' is-included' : ''}`} key={invoice.uuid}><div className="costings-supplier-info"><b>{invoice.supplier || 'Supplier not identified'}</b><span>{invoice.invoiceNumber ? `Invoice ${invoice.invoiceNumber}` : invoice.name}{invoice.timestamp && <> · {fmtTimestamp(invoice.timestamp)}</>}</span><strong>{amountLabel}</strong></div>{included ? <button className="costings-remove-button" onClick={() => removeInvoice(invoice.uuid)}>Remove</button> : <button className="costings-add-button" disabled={!Number.isFinite(amount)} onClick={() => addInvoice(invoice.uuid)}>Add</button>}</div>
     })}</div> : <p className="notes">No supplier invoice details were found for this job.</p>}</section>
     <section className="costings-misc"><h3>Misc Costs</h3><p className="costings-caption">Add a one-off cost to this job. These figures are saved on this device.</p><div className="costings-misc-entry"><label className="costings-misc-field"><span>£</span><input aria-label="Misc cost amount" type="number" min="0" step="0.01" inputMode="decimal" placeholder="0.00" value={miscInput} onChange={event => setMiscInput(event.target.value)}/></label><button className="costings-add-button" disabled={!miscInput || !Number.isFinite(Number.parseFloat(miscInput)) || Number.parseFloat(miscInput) < 0} onClick={addMiscCost}>Add cost</button></div>{adjustments.miscCosts.length > 0 && <div className="costings-misc-list">{adjustments.miscCosts.map(cost => <div className="costings-misc-row" key={cost.id}><span>Misc cost</span><b>{currency(cost.amount)}</b><button className="costings-remove-button" onClick={() => setAdjustments(current => ({ ...current, miscCosts: current.miscCosts.filter(item => item.id !== cost.id) }))}>Remove</button></div>)}</div>}</section>
-    <div className="costings-total costings-grand-total"><span>Total Cost</span><b>{currency(labourTotal + materialsTotal + miscTotal)}</b></div>
+    <div className="costings-total costings-grand-total"><span>Total (ex VAT)</span><b>{currency(totalExVat)}</b></div>
+    <div className="costings-total costings-vat-total"><span>VAT (20% on labour and materials)</span><b>{currency(vatAmount)}</b></div>
+    <div className="costings-total costings-grand-total costings-inc-vat"><span>Total inc VAT</span><b>{currency(totalIncVat)}</b></div>
     <section className="costings-visits"><h3>On-site clock-ins</h3>{visits.length ? <><div className="costings-visit-list">{visits.slice(0, visitsExpanded ? visits.length : 10).map(visit => <div className="costings-visit-row" key={visit.id}><b>{visit.staffName || staff.find(person => person.id === visit.staffUuid)?.name || 'Staff member'}</b><span>{fmtTimestamp(visit.startDate)}{visit.minutes !== null && <> · {formatHours(visit.minutes)}</>}</span></div>)}</div>{visits.length > 10 && <button className="notes-toggle costings-visits-toggle" aria-expanded={visitsExpanded} onClick={() => setVisitsExpanded(value => !value)}>{visitsExpanded ? 'Show 10 clock-ins' : `Show all ${visits.length} clock-ins`}</button>}</> : <p className="notes">No on-site clock-ins found for this job.</p>}</section>
   </div>
 }
