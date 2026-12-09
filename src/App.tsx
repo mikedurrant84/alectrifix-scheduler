@@ -94,6 +94,8 @@ function SchedulerApp() {
   const [view, setView] = useState<View>('Dispatch board')
   const [page, setPage] = useState<'schedule'|'jobs'>('schedule')
   const [offset, setOffset] = useState(0)
+  const dateToolbarRef = useRef<HTMLDivElement>(null)
+  const [compactDateVisible, setCompactDateVisible] = useState(false)
   const [selected, setSelected] = useState<Job | null>(null)
   const [jobDetailTab, setJobDetailTab] = useState<'details'|'costings'>('details')
   const [upcomingBookingsExpanded, setUpcomingBookingsExpanded] = useState(false)
@@ -137,6 +139,18 @@ function SchedulerApp() {
     const start = dateAt(offset)
     return [start]
   }, [offset])
+  useEffect(() => {
+    const updateCompactDate = () => {
+      const toolbar = dateToolbarRef.current
+      const header = document.querySelector('.topbar')
+      if (page !== 'schedule' || !toolbar || !header) { setCompactDateVisible(false); return }
+      setCompactDateVisible(toolbar.getBoundingClientRect().bottom <= header.getBoundingClientRect().bottom)
+    }
+    window.addEventListener('scroll', updateCompactDate, { passive: true })
+    window.addEventListener('resize', updateCompactDate)
+    requestAnimationFrame(updateCompactDate)
+    return () => { window.removeEventListener('scroll', updateCompactDate); window.removeEventListener('resize', updateCompactDate) }
+  }, [page])
   useEffect(() => {
     if (connection !== 'live') return
     const from = dayKey(days[0])
@@ -446,6 +460,7 @@ function SchedulerApp() {
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand"><img className="brand-logo" src="/alectrifix-logo.jpg" alt="Alectrifix Electrical Services"/><span className="brand-divider"/><b>Scheduler</b></div>
+      {page==='schedule'&&compactDateVisible&&<div className="sticky-date-nav" aria-label="Change schedule date"><button className="arrow-btn" onClick={()=>shift(-1)} aria-label="Previous day"><ArrowLeft size={16}/></button><button className="today-btn" onClick={()=>setOffset(0)}>Today</button><button className="arrow-btn" onClick={()=>shift(1)} aria-label="Next day"><ArrowRight size={16}/></button></div>}
       <div className="top-actions"><span className="connection-pill"><i/> {liveWritesEnabled?'SERVICEM8 · LIVE EDITS':'SERVICEM8 · READ ONLY'}</span><button className="connect-action" onClick={disconnectServiceM8}>Disconnect</button></div>
     </header>
     <nav className="main-page-nav" aria-label="Main pages"><button className={page==='schedule'?'active':''} onClick={()=>setPage('schedule')}><CalendarDays size={16}/>Schedule</button><button className={page==='jobs'?'active':''} onClick={()=>setPage('jobs')}><BriefcaseBusiness size={16}/>All Jobs</button></nav>
@@ -458,7 +473,7 @@ function SchedulerApp() {
           <div className="view-switch"><button className={view==='Staff planner'?'active':''} onClick={()=>setView('Staff planner')}><Users size={15}/> Staff planner</button><button className={view==='Dispatch board'?'active':''} onClick={()=>setView('Dispatch board')}><SlidersHorizontal size={15}/> Dispatch board</button></div>
           <div className="toolbar-right"><div className="search-box"><Search size={15}/><input aria-label="Search jobs" placeholder="Search jobs..." value={query} onChange={e=>setQuery(e.target.value)}/><kbd>⌘ K</kbd></div><button className="filter-btn"><SlidersHorizontal size={15}/><span>Filter</span></button></div>
         </div>
-        <div className="date-toolbar"><div className="date-nav"><button className="arrow-btn" onClick={()=>shift(-1)} aria-label="Previous day"><ArrowLeft size={17}/></button><button className="today-btn" onClick={()=>setOffset(0)}>Today</button><button className="arrow-btn" onClick={()=>shift(1)} aria-label="Next day"><ArrowRight size={17}/></button><label className="date-picker-label"><span>{dateLabel}</span><input type="date" aria-label="Choose schedule date" value={dayKey(days[0])} onChange={event=>{if(event.target.value)setOffset(offsetForDay(event.target.value))}}/></label></div></div>
+        <div className="date-toolbar" ref={dateToolbarRef}><div className="date-nav"><button className="arrow-btn" onClick={()=>shift(-1)} aria-label="Previous day"><ArrowLeft size={17}/></button><button className="today-btn" onClick={()=>setOffset(0)}>Today</button><button className="arrow-btn" onClick={()=>shift(1)} aria-label="Next day"><ArrowRight size={17}/></button><label className="date-picker-label"><span>{dateLabel}</span><input type="date" aria-label="Choose schedule date" value={dayKey(days[0])} onChange={event=>{if(event.target.value)setOffset(offsetForDay(event.target.value))}}/></label></div></div>
         {view==='Staff planner' ? <div className="schedule-grid">
           <div className="grid-head"><div className="staff-head">TEAM <span>({staff.length})</span></div>{days.map(d=><div key={dayKey(d)} className={`day-head ${dayKey(d)===dayKey(baseDate)?'is-today':''}`}><span>{fmtDay(d,{weekday:'short'}).toUpperCase()}</span><strong>{fmtDay(d,{day:'numeric'})}</strong></div>)}</div>
           {staff.map(person=><div className="staff-row" key={person.id}><div className="staff-cell"><div className="staff-avatar" style={{background:person.color}}>{person.initials}</div><div><b>{person.name}</b><span>{person.role}</span></div><button aria-label={`More options for ${person.name}`}><MoreHorizontal size={17}/></button></div>{days.map(d=><div key={dayKey(d)} className="day-cell"><div className="day-cell-jobs">{filteredJobs.filter(j=>assignedStaff(j).includes(person.id)&&j.date===dayKey(d)).map(j=><JobCard key={j.id} job={j} onClick={()=>setSelected(j)}/>)}</div></div>)}</div>)}
