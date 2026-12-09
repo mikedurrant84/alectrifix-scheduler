@@ -468,6 +468,87 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           res.end('Could not load the ServiceM8 photo.')
         }
       })
+      server.middlewares.use('/api/servicem8/jobs', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        try {
+          const [jobs, activities, companies] = await Promise.all([
+            getAllPages('job.json', 'active eq 1', apiKey),
+            getAllPages('jobactivity.json', 'active eq 1', apiKey),
+            getAllPages('company.json', 'active eq 1', apiKey)
+          ])
+          const latestVisitByJob = new Map()
+          const scheduledSlots = new Map()
+          for (const activity of activities) {
+            if (String(activity.activity_was_recorded) === '1' && activity.job_uuid && typeof activity.start_date === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date)) {
+              const previous = latestVisitByJob.get(activity.job_uuid)
+              if (!previous || activity.start_date > previous) latestVisitByJob.set(activity.job_uuid, activity.start_date)
+            }
+            if (String(activity.activity_was_scheduled) !== '1' || String(activity.active) !== '1' || !activity.job_uuid || typeof activity.start_date !== 'string' || typeof activity.end_date !== 'string') continue
+            if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date) || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.end_date)) continue
+            const startDate = new Date(activity.start_date.replace(' ', 'T'))
+            const endDate = new Date(activity.end_date.replace(' ', 'T'))
+            if (!Number.isFinite(startDate.getTime()) || !Number.isFinite(endDate.getTime()) || endDate <= startDate) continue
+            const key = `${activity.job_uuid}|${activity.start_date}|${activity.end_date}`
+            if (!scheduledSlots.has(key)) scheduledSlots.set(key, { jobUuid: activity.job_uuid, date: activity.start_date.slice(0, 10), start: activity.start_date.slice(11, 16), duration: Math.max(15, Math.round((endDate.getTime() - startDate.getTime()) / 60000)), staffIds: [], activityIds: [], timestamp: activity.start_date })
+            const slot = scheduledSlots.get(key)
+            if (activity.staff_uuid && !slot.staffIds.includes(activity.staff_uuid)) slot.staffIds.push(activity.staff_uuid)
+            if (activity.uuid && activity.staff_uuid) slot.activityIds.push({ uuid: activity.uuid, staffUuid: activity.staff_uuid })
+          }
+          const schedulesByJob = new Map()
+          for (const slot of scheduledSlots.values()) {
+            if (!schedulesByJob.has(slot.jobUuid)) schedulesByJob.set(slot.jobUuid, [])
+            schedulesByJob.get(slot.jobUuid).push(slot)
+          }
+          const nowStamp = new Date().toISOString().replace('T', ' ').slice(0, 19)
+          const companiesById = new Map(companies.filter(Boolean).map(company => [company.uuid, company]))
+          const result = jobs.map(job => {
+            const company = companiesById.get(job.company_uuid) || {}
+            const description = String(job.job_description || '')
+            const [title, ...notes] = description.split('\n')
+            const jobDate = isValidDateKey(job.date) ? job.date : (typeof job.edit_date === 'string' && isValidDateKey(job.edit_date.slice(0, 10)) ? job.edit_date.slice(0, 10) : '1970-01-01')
+            const jobSchedules = schedulesByJob.get(job.uuid) || []
+            const selectedSchedule = jobSchedules.filter(slot => slot.timestamp >= nowStamp).sort((a, b) => a.timestamp.localeCompare(b.timestamp))[0]
+              || jobSchedules.sort((a, b) => b.timestamp.localeCompare(a.timestamp))[0]
+            return {
+              id: job.uuid,
+              serviceM8JobUuid: job.uuid,
+              companyUuid: job.company_uuid,
+              jobNumber: String(job.generated_job_id || ''),
+              title: (title || 'ServiceM8 job').slice(0, 120),
+              customer: company.name || [company.first, company.last].filter(Boolean).join(' ') || 'Customer',
+              address: job.job_address || '',
+              postcode: job.geo_postcode || '',
+              staffIds: selectedSchedule?.staffIds || [],
+              activityIds: selectedSchedule?.activityIds || [],
+              date: selectedSchedule?.date || jobDate,
+              start: selectedSchedule?.start || '',
+              duration: selectedSchedule?.duration || 0,
+              status: job.status || 'Work Order',
+              notes: notes.join('\n').trim(),
+              phone: company.phone || company.mobile || '',
+              color: '#dcebe2',
+              isUnscheduled: !selectedSchedule,
+              jobDate: isValidDateKey(job.date) ? job.date : null,
+              lastVisitedDate: latestVisitByJob.get(job.uuid) || null
+            }
+          })
+          res.end(JSON.stringify({ jobs: result, total: result.length }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          const resource = error?.serviceM8Resource || 'job data'
+          const apiError = status === 401
+            ? 'ServiceM8 did not accept the API key (HTTP 401). Check that it belongs to this account and is current.'
+            : status === 403
+              ? `ServiceM8 blocked access to ${resource} (HTTP 403). Check the API key’s access level.`
+              : 'Could not load the ServiceM8 jobs list.'
+          res.end(JSON.stringify({ error: apiError }))
+        }
+      })
       server.middlewares.use('/api/servicem8/schedule', async (req, res) => {
         res.setHeader('Content-Type', 'application/json')
         res.setHeader('Cache-Control', 'no-store')
@@ -611,6 +692,31 @@ async function getList(path, filter, apiKey) {
   }
   const body = await response.json()
   return Array.isArray(body) ? body : body ? [body] : []
+}
+
+async function getAllPages(path, filter, apiKey) {
+  const records = []
+  let cursor = '-1'
+  for (let page = 0; page < 1000; page += 1) {
+    const url = new URL(`${API_ROOT}/${path}`)
+    if (filter) url.searchParams.set('$filter', filter)
+    url.searchParams.set('cursor', cursor)
+    const response = await fetch(url, { headers: { 'X-API-Key': apiKey, Accept: 'application/json' } })
+    if (!response.ok) {
+      const error = new Error('ServiceM8 request failed')
+      error.statusCode = response.status
+      error.serviceM8Resource = path.startsWith('jobactivity') ? 'recorded schedule entries' : 'job records'
+      throw error
+    }
+    const body = await response.json()
+    records.push(...(Array.isArray(body) ? body : body ? [body] : []))
+    cursor = response.headers.get('x-next-cursor')
+    if (!cursor) return records
+  }
+  const error = new Error('ServiceM8 returned too many pages.')
+  error.statusCode = 502
+  error.serviceM8Resource = path.startsWith('jobactivity') ? 'recorded schedule entries' : 'job records'
+  throw error
 }
 
 async function postServiceM8(path, body, apiKey) {

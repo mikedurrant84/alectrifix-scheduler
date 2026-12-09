@@ -1,7 +1,7 @@
 import { Component, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
 import type { PointerEvent as ReactPointerEvent, TouchEvent as ReactTouchEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowLeft, ArrowRight, CalendarDays, Check, Clock3, Download, FileText, MapPin, MoreHorizontal, Phone, Plus, Search, SlidersHorizontal, Users, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, BriefcaseBusiness, CalendarDays, Check, Clock3, Download, FileText, MapPin, MoreHorizontal, Phone, Plus, RefreshCw, Search, SlidersHorizontal, Users, X } from 'lucide-react'
 import type { Job, Staff } from './services/types'
 
 type View = 'Staff planner' | 'Dispatch board'
@@ -12,6 +12,7 @@ type JobCostingRow = { staffUuid: string; staffName: string; minutes: number }
 type JobVisit = { id: string; staffUuid: string; staffName: string; startDate: string; endDate: string | null; minutes: number | null }
 type SupplierInvoice = { uuid: string; supplier: string | null; amountDue: string | null; netAmount?: string | null; vatAmount?: string | null; invoiceTotal?: string | null; vatStatus?: 'included' | 'exclusive' | 'unknown'; invoiceNumber: string | null; timestamp: string | null; name: string }
 type PendingScheduleChange = { original: Job; updated: Job }
+type AllServiceM8Job = Job & { jobDate: string | null; lastVisitedDate: string | null }
 type Customer = { uuid: string; name: string; phone: string; address?: string; postcode?: string }
 type PersonalCalendarEvent = { id: string; title: string; start: string; end: string; calendarDate: string; endCalendarDate: string; startMinute: number; endMinute: number; allDay: boolean }
 const baseDate = new Date()
@@ -23,6 +24,11 @@ const offsetForDay = (value: string) => {
 }
 const fmtDay = (d: Date, opts: Intl.DateTimeFormatOptions) => Number.isFinite(d.getTime()) ? new Intl.DateTimeFormat('en-GB', opts).format(d) : 'Date unavailable'
 const fmtTimestamp = (value: string) => { const date = new Date(value.replace(' ', 'T')); return Number.isNaN(date.getTime()) ? value : date.toLocaleString('en-GB') }
+const fmtJobListDate = (value: string | null | undefined) => {
+  if (!value) return 'Not recorded'
+  const date = new Date(`${value.slice(0, 10)}T12:00:00`)
+  return Number.isNaN(date.getTime()) ? value : fmtDay(date, { day: 'numeric', month: 'short', year: 'numeric' })
+}
 const assignedStaff = (job: Job) => job.staffIds ?? (job.staffId ? [job.staffId] : [])
 const dispatchStatusColor = (status: string, fallback: string) => {
   const normalized = status.trim().toLowerCase()
@@ -86,6 +92,7 @@ function SchedulerApp() {
   const [scheduleChangeError, setScheduleChangeError] = useState('')
   const [scheduleRefresh, setScheduleRefresh] = useState(0)
   const [view, setView] = useState<View>('Dispatch board')
+  const [page, setPage] = useState<'schedule'|'jobs'>('schedule')
   const [offset, setOffset] = useState(0)
   const [selected, setSelected] = useState<Job | null>(null)
   const [jobDetailTab, setJobDetailTab] = useState<'details'|'costings'>('details')
@@ -116,6 +123,14 @@ function SchedulerApp() {
   const [personalCalendarStatus, setPersonalCalendarStatus] = useState<'disconnected'|'loading'|'connected'|'error'>('disconnected')
   const [personalCalendarMessage, setPersonalCalendarMessage] = useState('')
   const [query, setQuery] = useState('')
+  const [allJobs, setAllJobs] = useState<AllServiceM8Job[]>([])
+  const [allJobsStatus, setAllJobsStatus] = useState<'idle'|'loading'|'loaded'|'error'>('idle')
+  const [allJobsError, setAllJobsError] = useState('')
+  const [allJobsRefresh, setAllJobsRefresh] = useState(0)
+  const [allJobsQuery, setAllJobsQuery] = useState('')
+  const [allJobsStatusFilter, setAllJobsStatusFilter] = useState('all')
+  const [allJobsVisitFilter, setAllJobsVisitFilter] = useState<'all'|'visited'|'not-visited'>('all')
+  const [allJobsSort, setAllJobsSort] = useState<'created'|'visited'|'number'>('created')
   useEffect(() => { setUpcomingBookingsExpanded(false); setJobDetailTab('details') }, [selected?.id])
   useEffect(() => { try { localStorage.removeItem('alectrifix-scheduler-demo-jobs-v1') } catch { /* Storage can be unavailable in private browsing. */ } }, [])
   const days = useMemo(() => {
@@ -136,6 +151,21 @@ function SchedulerApp() {
       .then(data => { setStaff(data.staff); setJobs(data.jobs); setConnectionMessage('Connected · read-only ServiceM8 schedule') })
       .catch(error => { setConnectionCode(''); setConnection('disconnected'); setJobs([]); setStaff([]); setConnectionMessage(error.message || 'Could not connect to ServiceM8.') })
   }, [connection, connectionCode, days, scheduleRefresh])
+  useEffect(() => {
+    if (connection !== 'live' || page !== 'jobs') return
+    let current = true
+    setAllJobsStatus('loading')
+    setAllJobsError('')
+    fetch('/api/servicem8/jobs', { headers: { 'X-Scheduler-Access-Code': connectionCode } })
+      .then(async response => {
+        const body = await response.json() as { jobs?: AllServiceM8Job[]; total?: number; error?: string }
+        if (!response.ok) throw new Error(body.error || 'Could not load ServiceM8 jobs.')
+        return body
+      })
+      .then(body => { if (current) { setAllJobs(body.jobs || []); setAllJobsStatus('loaded') } })
+      .catch(error => { if (current) { setAllJobsError(error.message || 'Could not load ServiceM8 jobs.'); setAllJobsStatus('error') } })
+    return () => { current = false }
+  }, [connection, connectionCode, page, allJobsRefresh])
   useEffect(() => {
     if (view !== 'Dispatch board' || !personalCalendarCode) return
     let current = true
@@ -287,6 +317,25 @@ function SchedulerApp() {
   }
   const dateLabel = fmtDay(days[0], { weekday:'long', day:'numeric', month:'long', year:'numeric' })
   const filteredJobs = jobs.filter(j => `${j.title} ${j.customer} ${j.id}`.toLowerCase().includes(query.toLowerCase()))
+  const allJobStatuses = [...new Set(allJobs.map(job => String(job.status || 'Other')))].sort((a, b) => a.localeCompare(b))
+  const visibleAllJobs = useMemo(() => {
+    const search = allJobsQuery.trim().toLowerCase()
+    return allJobs.filter(job => {
+      if (allJobsStatusFilter !== 'all' && job.status !== allJobsStatusFilter) return false
+      if (allJobsVisitFilter === 'visited' && !job.lastVisitedDate) return false
+      if (allJobsVisitFilter === 'not-visited' && job.lastVisitedDate) return false
+      return !search || `${job.jobNumber} ${job.customer} ${job.title} ${job.address} ${job.postcode} ${job.status}`.toLowerCase().includes(search)
+    }).sort((a, b) => {
+      const byNumber = (a.jobNumber || '').localeCompare(b.jobNumber || '', 'en-GB', { numeric: true, sensitivity: 'base' })
+      if (allJobsSort === 'number') return byNumber
+      if (allJobsSort === 'visited') {
+        if (!a.lastVisitedDate) return b.lastVisitedDate ? 1 : byNumber
+        if (!b.lastVisitedDate) return -1
+        return b.lastVisitedDate.localeCompare(a.lastVisitedDate) || byNumber
+      }
+      return -byNumber
+    })
+  }, [allJobs, allJobsQuery, allJobsSort, allJobsStatusFilter, allJobsVisitFilter])
   const upcomingBookings = selected ? liveUpcomingBookings.filter(job => `${job.date} ${job.start}` > `${selected.date} ${selected.start || '00:00'}`).sort((a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`)) : []
   const shift = (step: number) => setOffset(n => n + step)
   const connectServiceM8 = async () => {
@@ -326,12 +375,16 @@ function SchedulerApp() {
     setPersonalCalendarMessage('')
   }
   const disconnectServiceM8 = () => {
+    setPage('schedule')
     setConnectionCode('')
     setConnection('disconnected')
     setLiveWritesEnabled(false)
     setCustomers([])
     setJobs([])
     setStaff([])
+    setAllJobs([])
+    setAllJobsStatus('idle')
+    setAllJobsError('')
     setSelected(null)
     setEditorJob(null)
     setConnectionMessage('Disconnected from ServiceM8. Connect to load the schedule.')
@@ -395,7 +448,9 @@ function SchedulerApp() {
       <div className="brand"><img className="brand-logo" src="/alectrifix-logo.jpg" alt="Alectrifix Electrical Services"/><span className="brand-divider"/><b>Scheduler</b></div>
       <div className="top-actions"><span className="connection-pill"><i/> {liveWritesEnabled?'SERVICEM8 · LIVE EDITS':'SERVICEM8 · READ ONLY'}</span><button className="connect-action" onClick={disconnectServiceM8}>Disconnect</button></div>
     </header>
+    <nav className="main-page-nav" aria-label="Main pages"><button className={page==='schedule'?'active':''} onClick={()=>setPage('schedule')}><CalendarDays size={16}/>Schedule</button><button className={page==='jobs'?'active':''} onClick={()=>setPage('jobs')}><BriefcaseBusiness size={16}/>All Jobs</button></nav>
     <main className="main-content">
+      {page==='schedule' ? <>
       <div className="page-heading"><div><div className="eyebrow">SERVICEM8 <span>/</span> SCHEDULING</div><h1>Schedule</h1><p>Live jobs and staff from ServiceM8.</p></div><button className="primary-btn" onClick={createJob}><Plus size={17}/> New ServiceM8 booking</button></div>
       {connectionMessage&&<div className="connection-message" role="status">{connectionMessage}</div>}
       <section className="scheduler-panel">
@@ -410,6 +465,31 @@ function SchedulerApp() {
         </div> : <div className="dispatch-board"><div className="dispatch-staff-col"><div className="dispatch-head">TEAM</div><div className="dispatch-calendar-person"><div><b>iCloud</b></div><button type="button" onClick={personalCalendarStatus==='connected'?disconnectPersonalCalendar:connectPersonalCalendar}>{personalCalendarStatus==='connected'?'Disconnect':personalCalendarCode?'Refresh':'Connect'}</button></div>{staff.map(p=><div className="dispatch-person" key={p.id} title={p.name} aria-label={`Staff: ${p.name}`}><div className="staff-avatar" style={{background:p.color}}>{p.initials}</div></div>)}</div><div className="dispatch-scroll"><div className="dispatch-timeline">{hourSlots.map(h=><div key={h}>{timeLabel(h)}</div>)}<div>17:00</div></div><div className="dispatch-calendar-lane">{hourSlots.map(h=><i key={h}/>)}{personalCalendarStatus==='loading'&&<span className="calendar-lane-message">Loading iCloud calendar…</span>}{personalCalendarStatus==='error'&&<span className="calendar-lane-message error">{personalCalendarMessage}</span>}{personalCalendarStatus==='disconnected'&&<span className="calendar-lane-message">Connect your personal calendar to see events</span>}{personalCalendarStatus==='connected'&&personalEventsForSelectedDay.length===0&&<span className="calendar-lane-message">No events from this feed on {personalCalendarDateLabel}</span>}{personalEventsForSelectedDay.map(event=>{const startMinute=event.allDay?420:event.startMinute;const endMinute=event.allDay?1020:(event.endCalendarDate>event.calendarDate?1020:event.endMinute);if(event.allDay)return <div className="personal-calendar-event all-day" key={event.id} title={event.title}><b>All day</b><span>{event.title}</span></div>;if(endMinute<=420||startMinute>=1020)return null;const visibleStart=Math.max(420,startMinute),visibleEnd=Math.min(1020,Math.max(visibleStart+15,endMinute));return <div className="personal-calendar-event" key={event.id} style={{left:`${(visibleStart-420)/600*100}%`,width:`${Math.max((visibleEnd-visibleStart)/600*100,3)}%`}} title={event.title}><b>{`${String(Math.floor(event.startMinute/60)).padStart(2,'0')}:${String(event.startMinute%60).padStart(2,'0')}`}</b><span>{event.title}</span></div>})}</div>{staff.map(person=><div className="dispatch-lane" key={person.id} data-staff-id={person.id}>{hourSlots.map(h=><i key={h}/>)}{filteredJobs.filter(j=>assignedStaff(j).includes(person.id)&&j.date===dayKey(days[0])).map(j=><DispatchJob key={`${j.id}-${person.id}`} job={j} sourceStaffId={person.id} editable={liveWritesEnabled} onClick={()=>setSelected(j)} onPropose={change=>{setScheduleChangeError('');setPendingScheduleChange(change)}} />)}</div>)}</div></div>}
       </section>
       <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>{liveWritesEnabled?'Live editing enabled':'Read only · live changes disabled'}</span></footer>
+      </> : <>
+      <div className="page-heading"><div><div className="eyebrow">SERVICEM8 <span>/</span> JOBS</div><h1>All Jobs</h1><p>Search and browse your ServiceM8 jobs.</p></div><button className="refresh-jobs-button" onClick={()=>{setAllJobsStatus('idle');setAllJobsRefresh(value=>value+1)}} disabled={allJobsStatus==='loading'}><RefreshCw size={16}/>{allJobsStatus==='loading'?'Refreshing…':'Refresh jobs'}</button></div>
+      {connectionMessage&&<div className="connection-message" role="status">{connectionMessage}</div>}
+      <section className="all-jobs-panel">
+        <div className="all-jobs-toolbar">
+          <label className="all-jobs-search"><Search size={17}/><input type="search" aria-label="Search all jobs" placeholder="Search job number, customer, description or address" value={allJobsQuery} onChange={event=>setAllJobsQuery(event.target.value)}/></label>
+          <label className="all-jobs-select"><span>Status</span><select aria-label="Filter jobs by status" value={allJobsStatusFilter} onChange={event=>setAllJobsStatusFilter(event.target.value)}><option value="all">All statuses</option>{allJobStatuses.map(status=><option key={status} value={status}>{status}</option>)}</select></label>
+          <label className="all-jobs-select"><span>Visit</span><select aria-label="Filter jobs by visit" value={allJobsVisitFilter} onChange={event=>setAllJobsVisitFilter(event.target.value as 'all'|'visited'|'not-visited')}><option value="all">All visits</option><option value="visited">Visited on site</option><option value="not-visited">Not yet visited</option></select></label>
+          <label className="all-jobs-select"><span>Sort by</span><select aria-label="Sort jobs" value={allJobsSort} onChange={event=>setAllJobsSort(event.target.value as 'created'|'visited'|'number')}><option value="created">Recently created</option><option value="visited">Recently visited</option><option value="number">Job number</option></select></label>
+        </div>
+        <p className="all-jobs-sort-hint">Recently created shows higher job numbers first. Job number shows them in ascending order.</p>
+        {allJobsStatus==='loading'&&<p className="all-jobs-state">Loading ServiceM8 jobs…</p>}
+        {allJobsStatus==='error'&&<div className="all-jobs-state error"><p>{allJobsError}</p><button onClick={()=>setAllJobsRefresh(value=>value+1)}>Try again</button></div>}
+        {allJobsStatus==='loaded'&&<>
+          <div className="all-jobs-count">Showing {visibleAllJobs.length} of {allJobs.length} jobs</div>
+          {visibleAllJobs.length?<div className="all-jobs-list">{visibleAllJobs.map(job=><button className="all-job-row" key={job.serviceM8JobUuid} onClick={()=>setSelected(job)}>
+            <div className="all-job-main"><span className={`status-tag ${String(job.status).toLowerCase().replace(/\s+/g,'-')}`}><i/>{job.status}</span><div><strong>{job.customer}</strong><span>{job.title}</span></div></div>
+            <div className="all-job-number">{job.jobNumber||'No job number'}</div>
+            <div className="all-job-meta"><span>{job.lastVisitedDate?`Last visited ${fmtJobListDate(job.lastVisitedDate)}`:'Not yet visited'}</span><span>Job date · {fmtJobListDate(job.jobDate)}</span></div>
+            <ArrowRight className="all-job-arrow" size={18}/>
+          </button>)}</div>:<p className="all-jobs-state">No jobs match these search and filter options.</p>}
+        </>}
+      </section>
+      <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>{allJobsStatus==='loaded'?`${allJobs.length} active jobs loaded`:'Live ServiceM8 jobs'}</span></footer>
+      </>}
     </main>
     {pendingScheduleChange&&<div className="schedule-confirm-backdrop" onClick={()=>{if(!savingBooking){setPendingScheduleChange(null);setScheduleChangeError('')}}}><section className="schedule-confirm-panel" role="dialog" aria-modal="true" aria-labelledby="schedule-confirm-title" onClick={event=>event.stopPropagation()}><div className="schedule-confirm-heading"><div><span className="eyebrow">DISPATCH BOARD</span><h2 id="schedule-confirm-title">Confirm booking change</h2></div><button className="icon-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} aria-label="Cancel booking change" disabled={savingBooking}><X size={19}/></button></div><p className="schedule-confirm-job"><b>{pendingScheduleChange.updated.customer}</b><span>{pendingScheduleChange.updated.title}{pendingScheduleChange.updated.jobNumber&&` · ${pendingScheduleChange.updated.jobNumber}`}</span></p><div className="schedule-confirm-change"><div><label>FROM</label><b>{formatDispatchChange(pendingScheduleChange.original,staff)}</b></div><ArrowRight size={17}/><div><label>TO</label><b>{formatDispatchChange(pendingScheduleChange.updated,staff)}</b></div></div>{scheduleChangeError&&<p className="schedule-confirm-error" role="alert">{scheduleChangeError}</p>}<div className="schedule-confirm-actions"><button className="schedule-cancel-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} disabled={savingBooking}>Cancel</button><button className="primary-btn" onClick={()=>void confirmScheduleChange()} disabled={savingBooking}>{savingBooking?'Saving…':'Confirm change'}</button></div></section></div>}
     {selected&&<div className="modal-backdrop" onClick={()=>setSelected(null)}><aside className="detail-panel" onClick={e=>e.stopPropagation()}><div className="detail-top"><span className="eyebrow">JOB DETAILS</span><button className="icon-btn" onClick={()=>setSelected(null)} aria-label="Close details"><X size={19}/></button></div><div className="job-detail-tabs" role="tablist" aria-label="Job information"><button role="tab" aria-selected={jobDetailTab==='details'} className={jobDetailTab==='details'?'active':''} onClick={()=>setJobDetailTab('details')}>Job details</button><button role="tab" aria-selected={jobDetailTab==='costings'} className={jobDetailTab==='costings'?'active':''} onClick={()=>setJobDetailTab('costings')}>Costings</button></div><div className="detail-tab-content" hidden={jobDetailTab==='costings'}><div className="detail-title"><span className={`status-tag ${selected.status.toLowerCase().replace(' ','-')}`}><i/>{selected.status}</span><h2>{selected.customer}</h2><p>{selected.title}</p>{selected.jobNumber&&<span className="detail-job-number">Job number · {selected.jobNumber}</span>}</div><div className="detail-section"><label>CUSTOMER DETAILS</label><div className="detail-line"><MapPin size={17}/><span>{selected.address}<br/>{selected.postcode}</span></div><div className="detail-line"><Phone size={17}/><span>{selected.phone}</span></div></div><div className="detail-section"><label>THIS BOOKING</label>{selected.isUnscheduled?<div className="detail-line"><CalendarDays size={17}/><span>Not scheduled<br/>Job date · {fmtDay(new Date(`${selected.date}T12:00:00`),{weekday:'long',day:'numeric',month:'long'})}</span></div>:<><div className="detail-line"><CalendarDays size={17}/><span>{fmtDay(new Date(`${selected.date}T12:00:00`),{weekday:'long',day:'numeric',month:'long'})}</span></div><div className="detail-line"><Clock3 size={17}/><span>{selected.start} · {selected.duration >= 60 ? `${Math.floor(selected.duration/60)}h${selected.duration%60?` ${selected.duration%60}m`:''}` : `${selected.duration} min`}</span></div><div className="detail-line"><Users size={17}/><span>{(assignedStaff(selected).map(id=>staff.find(s=>s.id===id)?.name).filter(Boolean).join(', ')||'Unallocated')}</span></div></>}<button className="primary-btn detail-action" onClick={()=>{setEditorJob(selected);setSelected(null)}}><Check size={16}/> Edit booking</button></div><div className="detail-section"><label>UPCOMING BOOKINGS</label>{connection==='live'&&liveUpcomingBookingsStatus==='loading'?<p className="notes">Loading upcoming bookings…</p>:connection==='live'&&liveUpcomingBookingsStatus==='error'?<p className="notes">Could not load upcoming bookings.</p>:upcomingBookings.length?<><div className="upcoming-booking-list">{upcomingBookings.slice(0,upcomingBookingsExpanded?undefined:1).map(booking=><button className="upcoming-booking" key={booking.id} onClick={()=>{setSelected(booking);setUpcomingBookingsExpanded(false)}}><span className="upcoming-booking-date">{fmtDay(new Date(`${booking.date}T12:00:00`),{weekday:'short',day:'numeric',month:'short'})}{booking.start&&` · ${booking.start}`}</span><span className="upcoming-booking-title">{booking.title}</span>{booking.jobNumber&&<small>{booking.jobNumber}</small>}</button>)}</div>{upcomingBookings.length>1&&<div className="detail-expand-controls"><button className="notes-toggle" aria-expanded={upcomingBookingsExpanded} onClick={()=>setUpcomingBookingsExpanded(value=>!value)}>{upcomingBookingsExpanded?'Show fewer bookings':`Show all ${upcomingBookings.length} bookings`}</button></div>}</>:<p className="notes">No upcoming bookings for this job.</p>}</div><div className="detail-section"><label>{connection==='live'?'JOB DIARY':'JOB NOTES'}</label>{connection==='live'?diaryNoteStatus==='loading'?<p className="notes">Loading job diary…</p>:diaryNoteStatus==='error'?<p className="notes">Could not load the job diary.</p>:diaryNotes.length?<><div className="diary-note-item"><p className="notes">{diaryNotes[0].note}</p><p className="note-date">Added {fmtTimestamp(diaryNotes[0].createDate)}{diaryNotes[0].authorStaffUuid&&<> · By {staff.find(person=>person.id===diaryNotes[0].authorStaffUuid)?.name||'staff member'}</>}</p></div>{diaryNotesExpanded&&diaryNotes.slice(1,1+diaryNotesVisibleCount).map((item,index)=><div className="diary-note-item older-note" key={`${item.createDate}-${index}`}><p className="notes">{item.note}</p><p className="note-date">Added {fmtTimestamp(item.createDate)}{item.authorStaffUuid&&<> · By {staff.find(person=>person.id===item.authorStaffUuid)?.name||'staff member'}</>}</p></div>)}{(diaryNotes.length>1||diaryNotesNextCursor)&&<div className="diary-note-controls">{!diaryNotesExpanded?<button className="notes-toggle" onClick={()=>{setDiaryNotesExpanded(true);setDiaryNotesVisibleCount(Math.min(10,Math.max(0,diaryNotes.length-1)))}}>Show earlier notes</button>:<><button className="notes-toggle" onClick={()=>{setDiaryNotesExpanded(false);setDiaryNotesVisibleCount(0)}}>Collapse notes</button>{(diaryNotesVisibleCount<diaryNotes.length-1||diaryNotesNextCursor)&&<button className="notes-toggle" onClick={revealMoreDiaryNotes} disabled={diaryNotesMoreLoading}>{diaryNotesMoreLoading?'Loading…':'Show 10 more'}</button>}</>}</div>}</>:<p className="notes">No notes found in the job diary.</p>:<p className="notes">{selected.notes}</p>}</div><div className="detail-section"><div className="attachment-heading"><label>JOB FILES</label>{connection==='live'&&jobFiles.length>0&&<button className="download-button" onClick={()=>void downloadBundle('files')} disabled={downloading!==null}><Download size={14}/>{downloading==='files'?'Preparing…':'Download all'}</button>}</div>{connection!=='live'?<p className="notes">Files are available when connected to ServiceM8.</p>:jobFilesStatus==='loading'?<p className="notes">Loading job files…</p>:jobFilesStatus==='error'?<p className="notes">Could not load job attachments.</p>:jobFiles.length?<><div className="job-file-list">{jobFiles.slice(0,jobFilesExpanded?jobFiles.length:4).map(file=><div className="job-file-row" key={file.uuid}><FileText size={18}/><div className="job-file-info"><b>{file.name}</b><small>{file.timestamp&&<>Added {fmtTimestamp(file.timestamp)}</>}{file.timestamp&&file.authorStaffUuid&&<> · </>}{file.authorStaffUuid&&<>By {staff.find(person=>person.id===file.authorStaffUuid)?.name||'staff member'}</>}</small></div><button className="file-download" aria-label={`Download ${file.name}`} onClick={()=>void downloadOneFile(file)}><Download size={16}/></button></div>)}</div>{jobFiles.length>4&&<div className="detail-expand-controls"><button className="notes-toggle" aria-expanded={jobFilesExpanded} onClick={()=>setJobFilesExpanded(value=>!value)}>{jobFilesExpanded?'Show fewer files':`Show all ${jobFiles.length} files`}</button></div>}</>:<p className="notes">No other files found for this job.</p>}</div><div className="detail-section"><div className="attachment-heading"><label>JOB PHOTOS</label>{connection==='live'&&jobPhotos.length>0&&<button className="download-button" onClick={()=>void downloadBundle('photos')} disabled={downloading!==null}><Download size={14}/>{downloading==='photos'?'Preparing…':'Download all'}</button>}</div>{connection!=='live'?<p className="notes">Photos are available when connected to ServiceM8.</p>:jobPhotosStatus==='loading'?<p className="notes">Loading job photos…</p>:jobPhotosStatus==='error'?<p className="notes">Could not load photos. Check that the ServiceM8 API key can read job photos.</p>:jobPhotos.length?<><div className="photo-grid">{jobPhotos.slice(0,jobPhotosExpanded?jobPhotos.length:4).map(photo=><button key={photo.uuid} className="photo-tile" onClick={()=>setViewingPhoto(photo)}><img src={photo.url} alt={photo.name}/><span>{photo.name}</span>{(photo.timestamp||photo.authorStaffUuid)&&<small>{photo.timestamp&&<>Added {fmtTimestamp(photo.timestamp)}</>}{photo.timestamp&&photo.authorStaffUuid&&<> · </>}{photo.authorStaffUuid&&<>By {staff.find(person=>person.id===photo.authorStaffUuid)?.name||'staff member'}</>}</small>}</button>)}</div>{jobPhotos.length>4&&<div className="detail-expand-controls"><button className="notes-toggle" aria-expanded={jobPhotosExpanded} onClick={()=>setJobPhotosExpanded(value=>!value)}>{jobPhotosExpanded?'Show fewer photos':`Show all ${jobPhotos.length} photos`}</button></div>}</>:<p className="notes">No photos found for this job.</p>}</div></div>{jobDetailTab==='costings'&&<JobCostings key={selected.serviceM8JobUuid || selected.id} job={selected} connection={connection} connectionCode={connectionCode} staff={staff}/>}</aside></div>}
