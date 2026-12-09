@@ -28,7 +28,7 @@ async function fetchIcloudCalendarFeed(rawUrl) {
 }
 
 function parseIcloudCalendarEvents(ics, rangeFrom, rangeTo) {
-  const root = new ICAL.Component(ICAL.parse(ics)[1])
+  const root = new ICAL.Component(ICAL.parse(ics))
   const result = []
   const dateKey = value => `${value.year}-${String(value.month).padStart(2, '0')}-${String(value.day).padStart(2, '0')}`
   const add = (event, start, end, id) => {
