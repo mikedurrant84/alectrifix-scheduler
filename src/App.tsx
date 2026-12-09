@@ -1,10 +1,9 @@
 import { Component, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
 import type { PointerEvent as ReactPointerEvent, TouchEvent as ReactTouchEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronDown, Clock3, Download, FileText, MapPin, MoreHorizontal, Phone, Plus, Search, SlidersHorizontal, Users, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, CalendarDays, Check, Clock3, Download, FileText, MapPin, MoreHorizontal, Phone, Plus, Search, SlidersHorizontal, Users, X } from 'lucide-react'
 import type { Job, Staff } from './services/types'
 
-type Range = 'Day' | 'Week' | 'Fortnight'
 type View = 'Staff planner' | 'Dispatch board'
 type JobPhoto = { uuid: string; name: string; fileType: string; timestamp: string | null; authorStaffUuid?: string | null; url: string }
 type DiaryNote = { note: string; createDate: string; authorStaffUuid?: string | null }
@@ -86,7 +85,6 @@ function SchedulerApp() {
   const [pendingScheduleChange, setPendingScheduleChange] = useState<PendingScheduleChange | null>(null)
   const [scheduleChangeError, setScheduleChangeError] = useState('')
   const [scheduleRefresh, setScheduleRefresh] = useState(0)
-  const [range, setRange] = useState<Range>('Day')
   const [view, setView] = useState<View>('Dispatch board')
   const [offset, setOffset] = useState(0)
   const [selected, setSelected] = useState<Job | null>(null)
@@ -121,10 +119,9 @@ function SchedulerApp() {
   useEffect(() => { setUpcomingBookingsExpanded(false); setJobDetailTab('details') }, [selected?.id])
   useEffect(() => { try { localStorage.removeItem('alectrifix-scheduler-demo-jobs-v1') } catch { /* Storage can be unavailable in private browsing. */ } }, [])
   const days = useMemo(() => {
-    const count = range === 'Day' ? 1 : range === 'Week' ? 7 : 14
     const start = dateAt(offset)
-    return Array.from({ length: count }, (_, i) => { const d = new Date(start); d.setDate(d.getDate()+i); return d })
-  }, [range, offset])
+    return [start]
+  }, [offset])
   useEffect(() => {
     if (connection !== 'live') return
     const from = dayKey(days[0])
@@ -288,12 +285,10 @@ function SchedulerApp() {
     } catch { setConnectionMessage('Could not load more job diary notes. Please try again.') }
     finally { setDiaryNotesMoreLoading(false) }
   }
-  const dateLabel = range === 'Day'
-    ? fmtDay(days[0], { weekday:'long', day:'numeric', month:'long', year:'numeric' })
-    : `${fmtDay(days[0],{day:'numeric',month:'short'})} – ${fmtDay(days[days.length-1],{day:'numeric',month:'short',year:'numeric'})}`
+  const dateLabel = fmtDay(days[0], { weekday:'long', day:'numeric', month:'long', year:'numeric' })
   const filteredJobs = jobs.filter(j => `${j.title} ${j.customer} ${j.id}`.toLowerCase().includes(query.toLowerCase()))
   const upcomingBookings = selected ? liveUpcomingBookings.filter(job => `${job.date} ${job.start}` > `${selected.date} ${selected.start || '00:00'}`).sort((a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`)) : []
-  const shift = (step: number) => setOffset(n => n + step * (range === 'Day' ? 1 : range === 'Week' ? 7 : 14))
+  const shift = (step: number) => setOffset(n => n + step)
   const connectServiceM8 = async () => {
     try {
       const response = await fetch('/api/servicem8/config')
@@ -391,13 +386,13 @@ function SchedulerApp() {
   const personalCalendarDateLabel = fmtDay(days[0], { weekday: 'short', day: 'numeric', month: 'short' })
 
   if (connection === 'disconnected') return <div className="app-shell">
-    <header className="topbar"><div className="brand"><div className="brand-mark">A</div><span>ALECTRIFIX</span><span className="brand-divider"/><b>Scheduler</b></div></header>
+    <header className="topbar"><div className="brand"><img className="brand-logo" src="/alectrifix-logo.jpg" alt="Alectrifix Electrical Services"/><span className="brand-divider"/><b>Scheduler</b></div></header>
     <main className="connection-gate"><div className="connection-gate-card"><div className="brand-mark">A</div><h1>Connect to ServiceM8</h1><p>This scheduler uses your live ServiceM8 jobs and staff. Connect to load your schedule and manage bookings.</p>{connectionMessage&&<div className="connection-message" role="status">{connectionMessage}</div>}<button className="primary-btn" onClick={connectServiceM8}><Check size={16}/> Connect ServiceM8</button></div></main>
   </div>
 
   return <div className="app-shell">
     <header className="topbar">
-      <div className="brand"><div className="brand-mark">A</div><span>ALECTRIFIX</span><span className="brand-divider"/><b>Scheduler</b></div>
+      <div className="brand"><img className="brand-logo" src="/alectrifix-logo.jpg" alt="Alectrifix Electrical Services"/><span className="brand-divider"/><b>Scheduler</b></div>
       <div className="top-actions"><span className="connection-pill"><i/> {liveWritesEnabled?'SERVICEM8 · LIVE EDITS':'SERVICEM8 · READ ONLY'}</span><button className="connect-action" onClick={disconnectServiceM8}>Disconnect</button></div>
     </header>
     <main className="main-content">
@@ -406,12 +401,10 @@ function SchedulerApp() {
       <section className="scheduler-panel">
         <div className="panel-toolbar">
           <div className="view-switch"><button className={view==='Staff planner'?'active':''} onClick={()=>setView('Staff planner')}><Users size={15}/> Staff planner</button><button className={view==='Dispatch board'?'active':''} onClick={()=>setView('Dispatch board')}><SlidersHorizontal size={15}/> Dispatch board</button></div>
-          <div className="range-control">{(['Day','Week','Fortnight'] as Range[]).map(r=><button key={r} className={range===r?'active':''} onClick={()=>{setRange(r);setOffset(0)}}>{r}</button>)}</div>
           <div className="toolbar-right"><div className="search-box"><Search size={15}/><input aria-label="Search jobs" placeholder="Search jobs..." value={query} onChange={e=>setQuery(e.target.value)}/><kbd>⌘ K</kbd></div><button className="filter-btn"><SlidersHorizontal size={15}/><span>Filter</span></button></div>
         </div>
-        <div className="date-toolbar"><div className="date-nav"><button className="arrow-btn" onClick={()=>shift(-1)} aria-label="Previous period"><ArrowLeft size={17}/></button><button className="today-btn" onClick={()=>setOffset(0)}>Today</button><button className="arrow-btn" onClick={()=>shift(1)} aria-label="Next period"><ArrowRight size={17}/></button><label className="date-picker-label"><span>{dateLabel}</span><input type="date" aria-label="Choose schedule date" value={dayKey(days[0])} onChange={event=>{if(event.target.value)setOffset(offsetForDay(event.target.value))}}/></label></div><button className="team-select"><span className="team-stack">{staff.slice(0,3).map(s=><i key={s.id} style={{background:s.color}}>{s.initials[0]}</i>)}</span> All team <ChevronDown size={14}/></button></div>
-        {view==='Dispatch board'&&<p className="dispatch-board-tip">{connection==='live'&&!liveWritesEnabled?'Live schedule changes are disabled. Turn them on to move or resize bookings.':'Press and hold a booking to move it. Hold the right edge to resize. You’ll confirm before it saves.'}</p>}
-        {view==='Staff planner' ? <div className={`schedule-grid ${range!=='Day'?'multi-day':''}`}>
+        <div className="date-toolbar"><div className="date-nav"><button className="arrow-btn" onClick={()=>shift(-1)} aria-label="Previous day"><ArrowLeft size={17}/></button><button className="today-btn" onClick={()=>setOffset(0)}>Today</button><button className="arrow-btn" onClick={()=>shift(1)} aria-label="Next day"><ArrowRight size={17}/></button><label className="date-picker-label"><span>{dateLabel}</span><input type="date" aria-label="Choose schedule date" value={dayKey(days[0])} onChange={event=>{if(event.target.value)setOffset(offsetForDay(event.target.value))}}/></label></div></div>
+        {view==='Staff planner' ? <div className="schedule-grid">
           <div className="grid-head"><div className="staff-head">TEAM <span>({staff.length})</span></div>{days.map(d=><div key={dayKey(d)} className={`day-head ${dayKey(d)===dayKey(baseDate)?'is-today':''}`}><span>{fmtDay(d,{weekday:'short'}).toUpperCase()}</span><strong>{fmtDay(d,{day:'numeric'})}</strong></div>)}</div>
           {staff.map(person=><div className="staff-row" key={person.id}><div className="staff-cell"><div className="staff-avatar" style={{background:person.color}}>{person.initials}</div><div><b>{person.name}</b><span>{person.role}</span></div><button aria-label={`More options for ${person.name}`}><MoreHorizontal size={17}/></button></div>{days.map(d=><div key={dayKey(d)} className="day-cell"><div className="day-cell-jobs">{filteredJobs.filter(j=>assignedStaff(j).includes(person.id)&&j.date===dayKey(d)).map(j=><JobCard key={j.id} job={j} onClick={()=>setSelected(j)}/>)}</div></div>)}</div>)}
         </div> : <div className="dispatch-board"><div className="dispatch-staff-col"><div className="dispatch-head">TEAM</div><div className="dispatch-calendar-person"><div><b>iCloud</b></div><button type="button" onClick={personalCalendarStatus==='connected'?disconnectPersonalCalendar:connectPersonalCalendar}>{personalCalendarStatus==='connected'?'Disconnect':personalCalendarCode?'Refresh':'Connect'}</button></div>{staff.map(p=><div className="dispatch-person" key={p.id} title={p.name} aria-label={`Staff: ${p.name}`}><div className="staff-avatar" style={{background:p.color}}>{p.initials}</div></div>)}</div><div className="dispatch-scroll"><div className="dispatch-timeline">{hourSlots.map(h=><div key={h}>{timeLabel(h)}</div>)}<div>17:00</div></div><div className="dispatch-calendar-lane">{hourSlots.map(h=><i key={h}/>)}{personalCalendarStatus==='loading'&&<span className="calendar-lane-message">Loading iCloud calendar…</span>}{personalCalendarStatus==='error'&&<span className="calendar-lane-message error">{personalCalendarMessage}</span>}{personalCalendarStatus==='disconnected'&&<span className="calendar-lane-message">Connect your personal calendar to see events</span>}{personalCalendarStatus==='connected'&&personalEventsForSelectedDay.length===0&&<span className="calendar-lane-message">No events from this feed on {personalCalendarDateLabel}</span>}{personalEventsForSelectedDay.map(event=>{const startMinute=event.allDay?420:event.startMinute;const endMinute=event.allDay?1020:(event.endCalendarDate>event.calendarDate?1020:event.endMinute);if(event.allDay)return <div className="personal-calendar-event all-day" key={event.id} title={event.title}><b>All day</b><span>{event.title}</span></div>;if(endMinute<=420||startMinute>=1020)return null;const visibleStart=Math.max(420,startMinute),visibleEnd=Math.min(1020,Math.max(visibleStart+15,endMinute));return <div className="personal-calendar-event" key={event.id} style={{left:`${(visibleStart-420)/600*100}%`,width:`${Math.max((visibleEnd-visibleStart)/600*100,3)}%`}} title={event.title}><b>{`${String(Math.floor(event.startMinute/60)).padStart(2,'0')}:${String(event.startMinute%60).padStart(2,'0')}`}</b><span>{event.title}</span></div>})}</div>{staff.map(person=><div className="dispatch-lane" key={person.id} data-staff-id={person.id}>{hourSlots.map(h=><i key={h}/>)}{filteredJobs.filter(j=>assignedStaff(j).includes(person.id)&&j.date===dayKey(days[0])).map(j=><DispatchJob key={`${j.id}-${person.id}`} job={j} sourceStaffId={person.id} editable={liveWritesEnabled} onClick={()=>setSelected(j)} onPropose={change=>{setScheduleChangeError('');setPendingScheduleChange(change)}} />)}</div>)}</div></div>}
