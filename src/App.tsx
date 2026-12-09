@@ -133,6 +133,14 @@ function SchedulerApp() {
   const [allJobsStatusFilter, setAllJobsStatusFilter] = useState('all')
   const [allJobsVisitFilter, setAllJobsVisitFilter] = useState<'all'|'visited'|'not-visited'>('all')
   const [allJobsSort, setAllJobsSort] = useState<'created'|'visited'|'number'>('created')
+  const [allJobsNextCursor, setAllJobsNextCursor] = useState<string | null>(null)
+  const [allJobsHasMore, setAllJobsHasMore] = useState(false)
+  const [allJobsMoreLoading, setAllJobsMoreLoading] = useState(false)
+  const [allJobsMoreError, setAllJobsMoreError] = useState('')
+  const [allJobsVisitsStatus, setAllJobsVisitsStatus] = useState<'idle'|'loading'|'loaded'|'error'>('idle')
+  const allJobsSentinelRef = useRef<HTMLDivElement>(null)
+  const allJobsMoreLoadingRef = useRef(false)
+  const allJobsVisitDatesRef = useRef<Record<string, string>>({})
   useEffect(() => { setUpcomingBookingsExpanded(false); setJobDetailTab('details') }, [selected?.id])
   useEffect(() => { try { localStorage.removeItem('alectrifix-scheduler-demo-jobs-v1') } catch { /* Storage can be unavailable in private browsing. */ } }, [])
   const days = useMemo(() => {
@@ -168,18 +176,59 @@ function SchedulerApp() {
   useEffect(() => {
     if (connection !== 'live' || page !== 'jobs') return
     let current = true
+    allJobsMoreLoadingRef.current = false
+    allJobsVisitDatesRef.current = {}
+    setAllJobs([])
+    setAllJobsNextCursor(null)
+    setAllJobsHasMore(false)
+    setAllJobsMoreLoading(false)
+    setAllJobsMoreError('')
     setAllJobsStatus('loading')
     setAllJobsError('')
-    fetch('/api/servicem8/jobs', { headers: { 'X-Scheduler-Access-Code': connectionCode } })
+    setAllJobsVisitsStatus('idle')
+    fetch('/api/servicem8/jobs?cursor=latest', { headers: { 'X-Scheduler-Access-Code': connectionCode } })
       .then(async response => {
-        const body = await response.json() as { jobs?: AllServiceM8Job[]; total?: number; error?: string }
+        const body = await response.json() as { jobs?: AllServiceM8Job[]; nextCursor?: string | null; error?: string }
         if (!response.ok) throw new Error(body.error || 'Could not load ServiceM8 jobs.')
         return body
       })
-      .then(body => { if (current) { setAllJobs(body.jobs || []); setAllJobsStatus('loaded') } })
+      .then(body => { if (current) { setAllJobs((body.jobs || []).map(job=>({...job,lastVisitedDate:allJobsVisitDatesRef.current[job.serviceM8JobUuid||job.id]||null}))); setAllJobsNextCursor(body.nextCursor || null); setAllJobsHasMore(Boolean(body.nextCursor)); setAllJobsStatus('loaded') } })
       .catch(error => { if (current) { setAllJobsError(error.message || 'Could not load ServiceM8 jobs.'); setAllJobsStatus('error') } })
     return () => { current = false }
   }, [connection, connectionCode, page, allJobsRefresh])
+  useEffect(() => {
+    if (connection !== 'live' || page !== 'jobs' || allJobsStatus !== 'loaded') return
+    let current = true
+    setAllJobsVisitsStatus('loading')
+    fetch('/api/servicem8/job-visits', { headers: { 'X-Scheduler-Access-Code': connectionCode } })
+      .then(async response => { const body = await response.json() as { lastVisitedDates?: Record<string,string>; error?: string }; if (!response.ok) throw new Error(body.error || 'Could not load visit dates.'); return body })
+      .then(body => {
+        if (!current) return
+        const dates = body.lastVisitedDates || {}
+        allJobsVisitDatesRef.current = dates
+        setAllJobs(currentJobs=>currentJobs.map(job=>({...job,lastVisitedDate:dates[job.serviceM8JobUuid||job.id]||null})))
+        setAllJobsVisitsStatus('loaded')
+      })
+      .catch(() => { if (current) setAllJobsVisitsStatus('error') })
+    return () => { current = false }
+  }, [connection, connectionCode, page, allJobsStatus, allJobsRefresh])
+  const loadMoreAllJobs = async () => {
+    if (!allJobsNextCursor || allJobsMoreLoadingRef.current) return
+    const cursor = allJobsNextCursor
+    allJobsMoreLoadingRef.current = true
+    setAllJobsMoreLoading(true)
+    setAllJobsMoreError('')
+    try {
+      const response = await fetch(`/api/servicem8/jobs?cursor=${encodeURIComponent(cursor)}`, { headers: { 'X-Scheduler-Access-Code': connectionCode } })
+      const body = await response.json() as { jobs?: AllServiceM8Job[]; nextCursor?: string | null; error?: string }
+      if (!response.ok) throw new Error(body.error || 'Could not load more ServiceM8 jobs.')
+      const nextJobs = (body.jobs || []).map(job=>({...job,lastVisitedDate:allJobsVisitDatesRef.current[job.serviceM8JobUuid||job.id]||null}))
+      setAllJobs(currentJobs=>{const ids=new Set(currentJobs.map(job=>job.serviceM8JobUuid));return [...currentJobs,...nextJobs.filter(job=>!ids.has(job.serviceM8JobUuid))]})
+      setAllJobsNextCursor(body.nextCursor || null)
+      setAllJobsHasMore(Boolean(body.nextCursor))
+    } catch (error) { setAllJobsMoreError(error instanceof Error ? error.message : 'Could not load more ServiceM8 jobs.') }
+    finally { allJobsMoreLoadingRef.current = false; setAllJobsMoreLoading(false) }
+  }
   useEffect(() => {
     if (view !== 'Dispatch board' || !personalCalendarCode) return
     let current = true
@@ -226,7 +275,8 @@ function SchedulerApp() {
     let current = true
     setLiveUpcomingBookings([])
     setLiveUpcomingBookingsStatus('loading')
-    fetch(`/api/servicem8/job-bookings/${encodeURIComponent(selected.serviceM8JobUuid)}`, { headers: { 'X-Scheduler-Access-Code': connectionCode } })
+    const requestedJobUuid = selected.serviceM8JobUuid
+    fetch(`/api/servicem8/job-bookings/${encodeURIComponent(requestedJobUuid)}`, { headers: { 'X-Scheduler-Access-Code': connectionCode } })
       .then(async response => {
         const body = await response.json() as { bookings: { id: string; date: string; start: string; duration: number; staffIds: string[]; activityIds: { uuid: string; staffUuid: string }[] }[]; error?: string }
         if (!response.ok) throw new Error(body.error || 'Could not load upcoming bookings.')
@@ -235,6 +285,10 @@ function SchedulerApp() {
       .then(body => {
         if (current) {
           setLiveUpcomingBookings(body.bookings.map(booking => ({ ...selected, ...booking, status: 'Confirmed', isUnscheduled: false })))
+          const now=new Date(), today=dayKey(now), nowTime=`${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`
+          const ordered=[...body.bookings].sort((a,b)=>`${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`))
+          const currentBooking=ordered.find(booking=>`${booking.date} ${booking.start}`>=`${today} ${nowTime}`)||ordered[ordered.length-1]
+          if(selected.isUnscheduled&&currentBooking)setSelected(job=>job?.serviceM8JobUuid===requestedJobUuid?{...job,...currentBooking,id:job.id,status:job.status,isUnscheduled:false}:job)
           setLiveUpcomingBookingsStatus('loaded')
         }
       })
@@ -350,6 +404,14 @@ function SchedulerApp() {
       return -byNumber
     })
   }, [allJobs, allJobsQuery, allJobsSort, allJobsStatusFilter, allJobsVisitFilter])
+  useEffect(() => {
+    const sentinel = allJobsSentinelRef.current
+    const searchingAllJobs=Boolean(allJobsQuery.trim())||allJobsStatusFilter!=='all'||(allJobsVisitFilter!=='all'&&allJobsVisitsStatus==='loaded')
+    if (page !== 'jobs' || allJobsStatus !== 'loaded' || !allJobsHasMore || (!visibleAllJobs.length&&!searchingAllJobs) || !sentinel) return
+    const observer = new IntersectionObserver(entries=>{if(entries.some(entry=>entry.isIntersecting))void loadMoreAllJobs()},{rootMargin:'500px 0px'})
+    observer.observe(sentinel)
+    return () => observer.disconnect()
+  }, [page, allJobsStatus, allJobsHasMore, allJobsNextCursor, allJobs.length, visibleAllJobs.length, allJobsQuery, allJobsStatusFilter, allJobsVisitFilter, allJobsVisitsStatus, connectionCode])
   const upcomingBookings = selected ? liveUpcomingBookings.filter(job => `${job.date} ${job.start}` > `${selected.date} ${selected.start || '00:00'}`).sort((a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`)) : []
   const shift = (step: number) => setOffset(n => n + step)
   const connectServiceM8 = async () => {
@@ -494,16 +556,18 @@ function SchedulerApp() {
         {allJobsStatus==='loading'&&<p className="all-jobs-state">Loading ServiceM8 jobs…</p>}
         {allJobsStatus==='error'&&<div className="all-jobs-state error"><p>{allJobsError}</p><button onClick={()=>setAllJobsRefresh(value=>value+1)}>Try again</button></div>}
         {allJobsStatus==='loaded'&&<>
-          <div className="all-jobs-count">Showing {visibleAllJobs.length} of {allJobs.length} jobs</div>
+          <div className="all-jobs-count">Showing {visibleAllJobs.length} of {allJobs.length} loaded jobs{allJobsHasMore?' · More load as you scroll':''}{allJobsSort==='visited'&&allJobsVisitsStatus==='loading'?' · Loading visit dates…':''}</div>
+          {allJobsVisitsStatus==='error'&&<p className="all-jobs-progress-note">Visit dates could not be loaded; job search is still available.</p>}
           {visibleAllJobs.length?<div className="all-jobs-list">{visibleAllJobs.map(job=><button className="all-job-row" key={job.serviceM8JobUuid} onClick={()=>setSelected(job)}>
             <div className="all-job-main"><span className={`status-tag ${String(job.status).toLowerCase().replace(/\s+/g,'-')}`}><i/>{job.status}</span><div><strong>{job.customer}</strong><span>{job.title}</span></div></div>
             <div className="all-job-number">{job.jobNumber||'No job number'}</div>
-            <div className="all-job-meta"><span>{job.lastVisitedDate?`Last visited ${fmtJobListDate(job.lastVisitedDate)}`:'Not yet visited'}</span><span>Job date · {fmtJobListDate(job.jobDate)}</span></div>
+            <div className="all-job-meta"><span>{allJobsVisitsStatus==='loading'?'Checking visit history…':job.lastVisitedDate?`Last visited ${fmtJobListDate(job.lastVisitedDate)}`:'Not yet visited'}</span><span>Job date · {fmtJobListDate(job.jobDate)}</span></div>
             <ArrowRight className="all-job-arrow" size={18}/>
           </button>)}</div>:<p className="all-jobs-state">No jobs match these search and filter options.</p>}
+          {allJobsHasMore&&<div className="all-jobs-load-more" ref={allJobsSentinelRef}>{allJobsMoreLoading?<span>Loading more jobs…</span>:allJobsMoreError?<><span>{allJobsMoreError}</span><button onClick={()=>void loadMoreAllJobs()}>Try again</button></>:visibleAllJobs.length?<span>Scroll to load more jobs</span>:<button onClick={()=>void loadMoreAllJobs()}>Load older jobs to continue searching</button>}</div>}
         </>}
       </section>
-      <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>{allJobsStatus==='loaded'?`${allJobs.length} active jobs loaded`:'Live ServiceM8 jobs'}</span></footer>
+      <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>{allJobsStatus==='loaded'?`${allJobs.length}${allJobsHasMore?' jobs loaded so far':' active jobs loaded'}`:'Live ServiceM8 jobs'}</span></footer>
       </>}
     </main>
     {pendingScheduleChange&&<div className="schedule-confirm-backdrop" onClick={()=>{if(!savingBooking){setPendingScheduleChange(null);setScheduleChangeError('')}}}><section className="schedule-confirm-panel" role="dialog" aria-modal="true" aria-labelledby="schedule-confirm-title" onClick={event=>event.stopPropagation()}><div className="schedule-confirm-heading"><div><span className="eyebrow">DISPATCH BOARD</span><h2 id="schedule-confirm-title">Confirm booking change</h2></div><button className="icon-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} aria-label="Cancel booking change" disabled={savingBooking}><X size={19}/></button></div><p className="schedule-confirm-job"><b>{pendingScheduleChange.updated.customer}</b><span>{pendingScheduleChange.updated.title}{pendingScheduleChange.updated.jobNumber&&` · ${pendingScheduleChange.updated.jobNumber}`}</span></p><div className="schedule-confirm-change"><div><label>FROM</label><b>{formatDispatchChange(pendingScheduleChange.original,staff)}</b></div><ArrowRight size={17}/><div><label>TO</label><b>{formatDispatchChange(pendingScheduleChange.updated,staff)}</b></div></div>{scheduleChangeError&&<p className="schedule-confirm-error" role="alert">{scheduleChangeError}</p>}<div className="schedule-confirm-actions"><button className="schedule-cancel-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} disabled={savingBooking}>Cancel</button><button className="primary-btn" onClick={()=>void confirmScheduleChange()} disabled={savingBooking}>{savingBooking?'Saving…':'Confirm change'}</button></div></section></div>}

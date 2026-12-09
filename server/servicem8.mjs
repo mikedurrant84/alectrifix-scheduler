@@ -58,6 +58,18 @@ function parseIcloudCalendarEvents(ics, rangeFrom, rangeTo) {
 }
 
 export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, personalCalendar = {}, deploymentAuth = {}) {
+  let activeCompanies = null
+  let activeCompaniesFetchedAt = 0
+  let activeCompaniesPromise = null
+  const getActiveCompanies = async () => {
+    if (activeCompanies && Date.now() - activeCompaniesFetchedAt < 5 * 60 * 1000) return activeCompanies
+    if (!activeCompaniesPromise) {
+      activeCompaniesPromise = getAllPages('company.json', 'active eq 1', apiKey)
+        .then(companies => { activeCompanies = companies; activeCompaniesFetchedAt = Date.now(); return companies })
+        .finally(() => { activeCompaniesPromise = null })
+    }
+    return activeCompaniesPromise
+  }
   return {
     name: 'alectrifix-servicem8-readonly',
     configurePreviewServer(server) {
@@ -468,6 +480,27 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           res.end('Could not load the ServiceM8 photo.')
         }
       })
+      server.middlewares.use('/api/servicem8/job-visits', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
+        try {
+          const activities = await getAllPages('jobactivity.json', "active eq 1 and activity_was_recorded eq '1'", apiKey)
+          const latestVisitByJob = new Map()
+          for (const activity of activities) {
+            if (!activity.job_uuid || typeof activity.start_date !== 'string' || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date)) continue
+            const previous = latestVisitByJob.get(activity.job_uuid)
+            if (!previous || activity.start_date > previous) latestVisitByJob.set(activity.job_uuid, activity.start_date)
+          }
+          res.end(JSON.stringify({ lastVisitedDates: Object.fromEntries(latestVisitByJob) }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected access to recorded visits. Check the API key permissions.' : 'Could not load recorded visit dates.' }))
+        }
+      })
       server.middlewares.use('/api/servicem8/jobs', async (req, res) => {
         res.setHeader('Content-Type', 'application/json')
         res.setHeader('Cache-Control', 'no-store')
@@ -475,44 +508,21 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
         if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The local connection is not configured.' })); return }
         if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The local access code is incorrect.' })); return }
         try {
-          const [jobs, activities, companies] = await Promise.all([
-            getAllPages('job.json', 'active eq 1', apiKey),
-            getAllPages('jobactivity.json', 'active eq 1', apiKey),
-            getAllPages('company.json', 'active eq 1', apiKey)
+          const parsed = new URL(req.url, 'http://localhost')
+          const cursor = parsed.searchParams.get('cursor') || '-1'
+          if (cursor !== 'latest' && cursor !== '-1' && !isUuid(cursor)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'The job list cursor is invalid.' })); return }
+          const [jobPage, companies] = await Promise.all([
+            cursor === 'latest'
+              ? getServiceM8Top('job.json', 'active eq 1', apiKey, 100, 'generated_job_id desc').then(page=>({...page,nextCursor:page.records.length<100?null:'-1'}))
+              : getServiceM8Page('job.json', 'active eq 1', apiKey, cursor, 100),
+            getActiveCompanies()
           ])
-          const latestVisitByJob = new Map()
-          const scheduledSlots = new Map()
-          for (const activity of activities) {
-            if (String(activity.activity_was_recorded) === '1' && activity.job_uuid && typeof activity.start_date === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date)) {
-              const previous = latestVisitByJob.get(activity.job_uuid)
-              if (!previous || activity.start_date > previous) latestVisitByJob.set(activity.job_uuid, activity.start_date)
-            }
-            if (String(activity.activity_was_scheduled) !== '1' || String(activity.active) !== '1' || !activity.job_uuid || typeof activity.start_date !== 'string' || typeof activity.end_date !== 'string') continue
-            if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.start_date) || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(activity.end_date)) continue
-            const startDate = new Date(activity.start_date.replace(' ', 'T'))
-            const endDate = new Date(activity.end_date.replace(' ', 'T'))
-            if (!Number.isFinite(startDate.getTime()) || !Number.isFinite(endDate.getTime()) || endDate <= startDate) continue
-            const key = `${activity.job_uuid}|${activity.start_date}|${activity.end_date}`
-            if (!scheduledSlots.has(key)) scheduledSlots.set(key, { jobUuid: activity.job_uuid, date: activity.start_date.slice(0, 10), start: activity.start_date.slice(11, 16), duration: Math.max(15, Math.round((endDate.getTime() - startDate.getTime()) / 60000)), staffIds: [], activityIds: [], timestamp: activity.start_date })
-            const slot = scheduledSlots.get(key)
-            if (activity.staff_uuid && !slot.staffIds.includes(activity.staff_uuid)) slot.staffIds.push(activity.staff_uuid)
-            if (activity.uuid && activity.staff_uuid) slot.activityIds.push({ uuid: activity.uuid, staffUuid: activity.staff_uuid })
-          }
-          const schedulesByJob = new Map()
-          for (const slot of scheduledSlots.values()) {
-            if (!schedulesByJob.has(slot.jobUuid)) schedulesByJob.set(slot.jobUuid, [])
-            schedulesByJob.get(slot.jobUuid).push(slot)
-          }
-          const nowStamp = new Date().toISOString().replace('T', ' ').slice(0, 19)
           const companiesById = new Map(companies.filter(Boolean).map(company => [company.uuid, company]))
-          const result = jobs.map(job => {
+          const jobs = jobPage.records.map(job => {
             const company = companiesById.get(job.company_uuid) || {}
             const description = String(job.job_description || '')
             const [title, ...notes] = description.split('\n')
             const jobDate = isValidDateKey(job.date) ? job.date : (typeof job.edit_date === 'string' && isValidDateKey(job.edit_date.slice(0, 10)) ? job.edit_date.slice(0, 10) : '1970-01-01')
-            const jobSchedules = schedulesByJob.get(job.uuid) || []
-            const selectedSchedule = jobSchedules.filter(slot => slot.timestamp >= nowStamp).sort((a, b) => a.timestamp.localeCompare(b.timestamp))[0]
-              || jobSchedules.sort((a, b) => b.timestamp.localeCompare(a.timestamp))[0]
             return {
               id: job.uuid,
               serviceM8JobUuid: job.uuid,
@@ -522,21 +532,21 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
               customer: company.name || [company.first, company.last].filter(Boolean).join(' ') || 'Customer',
               address: job.job_address || '',
               postcode: job.geo_postcode || '',
-              staffIds: selectedSchedule?.staffIds || [],
-              activityIds: selectedSchedule?.activityIds || [],
-              date: selectedSchedule?.date || jobDate,
-              start: selectedSchedule?.start || '',
-              duration: selectedSchedule?.duration || 0,
+              staffIds: [],
+              activityIds: [],
+              date: jobDate,
+              start: '',
+              duration: 0,
               status: job.status || 'Work Order',
               notes: notes.join('\n').trim(),
               phone: company.phone || company.mobile || '',
               color: '#dcebe2',
-              isUnscheduled: !selectedSchedule,
+              isUnscheduled: true,
               jobDate: isValidDateKey(job.date) ? job.date : null,
-              lastVisitedDate: latestVisitByJob.get(job.uuid) || null
+              lastVisitedDate: null
             }
           })
-          res.end(JSON.stringify({ jobs: result, total: result.length }))
+          res.end(JSON.stringify({ jobs, nextCursor: jobPage.nextCursor }))
         } catch (error) {
           const status = Number(error?.statusCode) || 502
           res.statusCode = status
@@ -717,6 +727,38 @@ async function getAllPages(path, filter, apiKey) {
   error.statusCode = 502
   error.serviceM8Resource = path.startsWith('jobactivity') ? 'recorded schedule entries' : 'job records'
   throw error
+}
+
+async function getServiceM8Page(path, filter, apiKey, cursor, pageSize = 100) {
+  const url = new URL(`${API_ROOT}/${path}`)
+  if (filter) url.searchParams.set('$filter', filter)
+  url.searchParams.set('cursor', cursor)
+  url.searchParams.set('$top', String(pageSize))
+  const response = await fetch(url, { headers: { 'X-API-Key': apiKey, Accept: 'application/json' } })
+  if (!response.ok) {
+    const error = new Error('ServiceM8 request failed')
+    error.statusCode = response.status
+    error.serviceM8Resource = path.startsWith('jobactivity') ? 'recorded schedule entries' : 'job records'
+    throw error
+  }
+  const body = await response.json()
+  return { records: Array.isArray(body) ? body : body ? [body] : [], nextCursor: response.headers.get('x-next-cursor') || null }
+}
+
+async function getServiceM8Top(path, filter, apiKey, pageSize = 100, sort = '') {
+  const url = new URL(`${API_ROOT}/${path}`)
+  if (filter) url.searchParams.set('$filter', filter)
+  if (sort) url.searchParams.set('$sort', sort)
+  url.searchParams.set('$top', String(pageSize))
+  const response = await fetch(url, { headers: { 'X-API-Key': apiKey, Accept: 'application/json' } })
+  if (!response.ok) {
+    const error = new Error('ServiceM8 request failed')
+    error.statusCode = response.status
+    error.serviceM8Resource = path.startsWith('jobactivity') ? 'recorded schedule entries' : 'job records'
+    throw error
+  }
+  const body = await response.json()
+  return { records: Array.isArray(body) ? body : body ? [body] : [] }
 }
 
 async function postServiceM8(path, body, apiKey) {
