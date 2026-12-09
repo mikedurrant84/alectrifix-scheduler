@@ -478,8 +478,9 @@ function JobCostings({ job, connection, connectionCode, staff }: { job: Job; con
   const labourTotal = rows.reduce((total, row) => total + costFor(row), 0)
   const currency = (amount: number) => amount.toLocaleString('en-GB', { style: 'currency', currency: 'GBP' })
   const invoiceAmount = (invoice: SupplierInvoice) => {
-    const usableAmount = invoice.netAmount || invoice.amountDue
-    return usableAmount ? Number.parseFloat(usableAmount.replace(/[^0-9.-]/g, '')) : Number.NaN
+    const invoiceTotal = invoice.invoiceTotal || invoice.amountDue
+    const inclusiveAmount = invoiceTotal ? Number.parseFloat(invoiceTotal.replace(/[^0-9.-]/g, '')) : Number.NaN
+    return Number.isFinite(inclusiveAmount) ? inclusiveAmount / 1.2 : Number.NaN
   }
   const includedInvoices = supplierInvoices.filter(invoice => adjustments.includedInvoiceUuids.includes(invoice.uuid))
   const materialsCost = includedInvoices.reduce((total, invoice) => total + (Number.isFinite(invoiceAmount(invoice)) ? invoiceAmount(invoice) : 0), 0)
@@ -513,12 +514,10 @@ function JobCostings({ job, connection, connectionCode, staff }: { job: Job; con
     <section className="costings-supplier-invoices"><h3>Supplier invoices</h3>{supplierInvoices.length ? <div className="costings-supplier-list">{supplierInvoices.map(invoice => {
       const included = adjustments.includedInvoiceUuids.includes(invoice.uuid)
       const amount = invoiceAmount(invoice)
-      const amountLabel = Number.isFinite(amount) ? `${invoice.netAmount ? 'Net ' : 'Amount used '}${currency(amount)}` : 'Net amount unavailable'
       const invoiceTotal = invoice.invoiceTotal || invoice.amountDue
-      const amountDetails = invoice.vatStatus === 'included'
-        ? `VAT ${invoice.vatAmount ? currency(Number.parseFloat(invoice.vatAmount.replace(/[^0-9.-]/g, ''))) : 'included'} · Invoice total ${invoiceTotal ? currency(Number.parseFloat(invoiceTotal.replace(/[^0-9.-]/g, ''))) : 'unavailable'} inc VAT`
-        : invoice.vatStatus === 'exclusive' ? 'VAT excluded from the invoice total' : 'VAT status not identified'
-      return <div className={`costings-supplier-row${included ? ' is-included' : ''}`} key={invoice.uuid}><div className="costings-supplier-info"><b>{invoice.supplier || 'Supplier not identified'}</b><span>{invoice.invoiceNumber ? `Invoice ${invoice.invoiceNumber}` : invoice.name}{invoice.timestamp && <> · {fmtTimestamp(invoice.timestamp)}</>}</span><span>{amountDetails}</span><strong>{amountLabel}</strong></div>{included ? <button className="costings-remove-button" onClick={() => removeInvoice(invoice.uuid)}>Remove</button> : <button className="costings-add-button" disabled={!Number.isFinite(amount)} onClick={() => addInvoice(invoice.uuid)}>Add</button>}</div>
+      const totalIncVat = invoiceTotal ? Number.parseFloat(invoiceTotal.replace(/[^0-9.-]/g, '')) : Number.NaN
+      const amountLabel = Number.isFinite(totalIncVat) ? `Invoice total inc VAT ${currency(totalIncVat)}` : 'Invoice total unavailable'
+      return <div className={`costings-supplier-row${included ? ' is-included' : ''}`} key={invoice.uuid}><div className="costings-supplier-info"><b>{invoice.supplier || 'Supplier not identified'}</b><span>{invoice.invoiceNumber ? `Invoice ${invoice.invoiceNumber}` : invoice.name}{invoice.timestamp && <> · {fmtTimestamp(invoice.timestamp)}</>}</span><span>Materials calculation uses the ex-VAT equivalent at 20%.</span><strong>{amountLabel}</strong></div>{included ? <button className="costings-remove-button" onClick={() => removeInvoice(invoice.uuid)}>Remove</button> : <button className="costings-add-button" disabled={!Number.isFinite(amount)} onClick={() => addInvoice(invoice.uuid)}>Add</button>}</div>
     })}</div> : <p className="notes">No supplier invoice details were found for this job.</p>}</section>
     <section className="costings-misc"><h3>Misc Costs</h3><p className="costings-caption">Add a one-off cost to this job. These figures are saved on this device.</p><div className="costings-misc-entry"><label className="costings-misc-field"><span>£</span><input aria-label="Misc cost amount" type="number" min="0" step="0.01" inputMode="decimal" placeholder="0.00" value={miscInput} onChange={event => setMiscInput(event.target.value)}/></label><button className="costings-add-button" disabled={!miscInput || !Number.isFinite(Number.parseFloat(miscInput)) || Number.parseFloat(miscInput) < 0} onClick={addMiscCost}>Add cost</button></div>{adjustments.miscCosts.length > 0 && <div className="costings-misc-list">{adjustments.miscCosts.map(cost => <div className="costings-misc-row" key={cost.id}><span>Misc cost</span><b>{currency(cost.amount)}</b><button className="costings-remove-button" onClick={() => setAdjustments(current => ({ ...current, miscCosts: current.miscCosts.filter(item => item.id !== cost.id) }))}>Remove</button></div>)}</div>}</section>
     <div className="costings-total costings-grand-total"><span>Total (ex VAT)</span><b>{currency(totalExVat)}</b></div>

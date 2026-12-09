@@ -345,7 +345,6 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           const invoiceCandidates = attachmentRecords.filter(item => String(item.related_object || '').toLowerCase() === 'job' && item.related_object_uuid === jobUuid && String(item.file_type || '').toLowerCase() === '.pdf')
           const supplierInvoices = (await mapLimit(invoiceCandidates, 2, async item => {
             const fromMetadata = parseSupplierInvoiceAttachment(item)
-            if (fromMetadata?.netAmount && fromMetadata.vatStatus !== 'unknown') return fromMetadata
             const fromPdf = await extractSupplierInvoiceFromPdf(item, jobNumber, apiKey)
             if (!fromMetadata) return fromPdf
             if (!fromPdf) return fromMetadata
@@ -357,7 +356,7 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
               netAmount: fromPdf.netAmount || fromMetadata.netAmount,
               vatAmount: fromPdf.vatAmount || fromMetadata.vatAmount,
               invoiceTotal: fromPdf.invoiceTotal || fromMetadata.invoiceTotal,
-              amountDue: fromPdf.invoiceTotal || fromMetadata.amountDue || fromPdf.amountDue,
+              amountDue: fromPdf.invoiceTotal || fromPdf.amountDue || fromMetadata.invoiceTotal || fromMetadata.amountDue,
               vatStatus: fromPdf.vatStatus !== 'unknown' ? fromPdf.vatStatus : fromMetadata.vatStatus || 'unknown'
             }
           })).filter(Boolean).sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
@@ -717,7 +716,7 @@ function parseSupplierInvoiceText(attachment, rawText, jobNumber) {
   return {
     uuid: attachment.uuid,
     supplier,
-    amountDue: invoiceTotal || netAmount,
+    amountDue: invoiceTotal || null,
     netAmount,
     vatAmount,
     invoiceTotal: invoiceTotal || null,
@@ -757,7 +756,7 @@ function parseSupplierInvoiceAttachment(attachment) {
   return {
     uuid: attachment.uuid,
     supplier: supplier || null,
-    amountDue: invoiceTotal || effectiveNet,
+    amountDue: invoiceTotal || null,
     netAmount: effectiveNet,
     vatAmount: vatAmount || null,
     invoiceTotal: invoiceTotal || null,
