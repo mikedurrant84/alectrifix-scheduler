@@ -513,7 +513,10 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           if (cursor !== 'latest' && cursor !== '-1' && !isUuid(cursor)) { res.statusCode = 400; res.end(JSON.stringify({ error: 'The job list cursor is invalid.' })); return }
           const [jobPage, companies] = await Promise.all([
             cursor === 'latest'
-              ? getServiceM8Top('job.json', 'active eq 1', apiKey, 100, 'generated_job_id desc').then(page=>({...page,nextCursor:page.records.length<100?null:'-1'}))
+              // generated_job_id is a string in ServiceM8, so sorting it directly
+              // puts SM999 ahead of SM4800. Use edit_date to select the newest
+              // records, then the client ranks the resulting job numbers numerically.
+              ? getServiceM8Top('job.json', 'active eq 1', apiKey, 100, 'edit_date desc').then(page=>({...page,nextCursor:page.records.length<100?null:'-1'}))
               : getServiceM8Page('job.json', 'active eq 1', apiKey, cursor, 100),
             getActiveCompanies()
           ])
