@@ -44,3 +44,4 @@
 .sticky-date-nav{display:none;align-items:center;gap:6px;flex:none}
 @media (orientation:landscape) and (max-height:600px){.sticky-date-nav{display:flex}.sticky-date-nav .arrow-btn,.sticky-date-nav .today-btn{height:30px}.sticky-date-nav .arrow-btn{width:30px;padding:0;place-items:center}.sticky-date-nav .today-btn{padding:0 10px}}
 @media (orientation:landscape) and (max-height:600px){.sticky-date-nav{gap:5px}.sticky-date-current{margin-left:3px;white-space:nowrap;color:#33453a;font-size:11px;font-weight:600}.topbar{gap:10px}.brand{flex:0 1 auto;min-width:0}.brand-logo{max-width:min(28vw,175px)}}
+.sticky-date-current{position:relative;display:inline-flex;align-items:center;min-height:30px;cursor:pointer}.sticky-date-current input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
