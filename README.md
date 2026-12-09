@@ -1,6 +1,6 @@
 # Alectrifix Mobile Scheduler
 
-A mobile-first scheduler built with React, TypeScript and Vite. It includes fictional demo data and an optional local ServiceM8 connection.
+A mobile-first scheduler built with React, TypeScript and Vite. Schedule data comes only from the connected ServiceM8 account; there is no sample schedule or offline demo mode.
 
 ## Start the app
 
@@ -9,7 +9,7 @@ A mobile-first scheduler built with React, TypeScript and Vite. It includes fict
 3. Run `npm run dev` and open the local address Vite prints (usually `http://localhost:5173`).
 4. To view a phone-sized layout, use the browser's responsive device view or open the local address on a phone connected to the same Wi-Fi using the Network address printed by Vite.
 
-Use **Staff planner** to see jobs grouped by electrician, or **Dispatch board** for a time-based view. The Day, Week and Fortnight controls change the visible period. Select any job to open its detail panel; the unallocated section lists jobs still waiting for an assignment. Search filters the demo jobs.
+Before using the scheduler, connect to ServiceM8. Use **Staff planner** to see jobs grouped by electrician, or **Dispatch board** for a time-based view. The Day, Week and Fortnight controls change the visible period. Select any job to open its detail panel; the unallocated section lists jobs still waiting for an assignment.
 
 ## Private hosted test deployment
 
@@ -27,7 +27,7 @@ Render can automatically redeploy after pushes to the connected Git branch, maki
 
 ## Project shape
 
-- `src/services/schedulerApi.ts` defines the scheduler data types and demo API.
+- `src/services/types.ts` defines the ServiceM8 schedule data types.
 - `src/App.tsx` contains the scheduling views and interactions.
 - `src/styles.css` contains responsive desktop and mobile styling.
 
@@ -44,13 +44,13 @@ The Dispatch Board has a separate read-only personal calendar lane above the sta
 
 After configuring the feed and code, restart `npm run dev`, open the Dispatch Board, and tap **Connect** on the Personal / iCloud row. It fetches read-only events for the displayed date range. The local access code is held in the current browser session only. Before deployment, add individual sign-in and keep this feed restricted to your own account.
 
-## Optional ServiceM8 connection
+## ServiceM8 connection
 
 The app can read scheduled activities, jobs, customers, staff, notes and attachments from ServiceM8. It also includes a create/edit booking form. Live saves are disabled by default and require explicit approval before enabling.
 
 1. In ServiceM8, create a private application/API key for this account. ServiceM8's official guidance describes private API keys for integrations used with one account.
 2. Copy `.env.example` to `.env.local` in this folder. Add the API key to `SERVICEM8_API_KEY` and choose a strong, private value for `SCHEDULER_ACCESS_CODE`. Leave `SERVICEM8_WRITES_ENABLED=false`. Do not send either value in chat. The API key is only used by the local backend.
-3. Restart the local app with `npm run dev`. Tap **Connect ServiceM8** and enter the access code when prompted. The app only reads live data after you choose Connect. The customer list is fetched when you open **New ServiceM8 booking**.
+3. Restart the local app with `npm run dev`. Tap **Connect ServiceM8** and enter the access code when prompted. The schedule is loaded directly from ServiceM8. The customer list is fetched when you open **New ServiceM8 booking**.
 4. The local access code protects the backend route while the development app is reachable on your Wi-Fi. Keep it private and disconnect from ServiceM8 when finished.
 
 This is a local development connection. A separately hosted backend with user sign-in is needed before using live business data outside this trusted local setup. The API key is not added to the frontend, and the app does not store live results in browser storage.

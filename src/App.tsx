@@ -1,12 +1,12 @@
 import { Component, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
 import type { PointerEvent as ReactPointerEvent, TouchEvent as ReactTouchEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowLeft, ArrowRight, Bell, CalendarDays, Check, ChevronDown, Clock3, Download, FileText, MapPin, Menu, MoreHorizontal, Phone, Plus, Search, SlidersHorizontal, Users, X } from 'lucide-react'
-import { demoSchedulerApi, type Job, type JobStatus, type Staff } from './services/schedulerApi'
+import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronDown, Clock3, Download, FileText, MapPin, MoreHorizontal, Phone, Plus, Search, SlidersHorizontal, Users, X } from 'lucide-react'
+import type { Job, Staff } from './services/types'
 
 type Range = 'Day' | 'Week' | 'Fortnight'
 type View = 'Staff planner' | 'Dispatch board'
-type JobPhoto = { uuid: string; name: string; timestamp: string | null; authorStaffUuid?: string | null; url: string }
+type JobPhoto = { uuid: string; name: string; fileType: string; timestamp: string | null; authorStaffUuid?: string | null; url: string }
 type DiaryNote = { note: string; createDate: string; authorStaffUuid?: string | null }
 type JobFile = { uuid: string; name: string; timestamp: string | null; authorStaffUuid?: string | null; fileType: string }
 type JobCostingRow = { staffUuid: string; staffName: string; minutes: number }
@@ -62,6 +62,19 @@ const makeZip = async (entries: { name: string; blob: Blob }[]) => {
 }
 const saveBlob = (blob: Blob, filename: string) => { const url = URL.createObjectURL(blob), link = document.createElement('a'); link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000) }
 const safeFilename = (name: string) => name.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'attachment'
+const extensionForType = (fileType: string, mimeType: string) => {
+  const normalized = String(fileType || '').trim().toLowerCase()
+  if (/^\.[a-z0-9]{1,8}$/.test(normalized)) return normalized
+  if (/^[a-z0-9]{1,8}$/.test(normalized)) return `.${normalized}`
+  const mime = (normalized.includes('/') ? normalized : mimeType).split(';')[0].trim().toLowerCase()
+  const known: Record<string, string> = { 'image/jpeg':'.jpg','image/png':'.png','image/gif':'.gif','image/webp':'.webp','image/heic':'.heic','image/heif':'.heif','image/tiff':'.tiff','image/bmp':'.bmp','application/pdf':'.pdf','text/plain':'.txt','text/csv':'.csv','application/zip':'.zip','application/msword':'.doc','application/vnd.openxmlformats-officedocument.wordprocessingml.document':'.docx','application/vnd.ms-excel':'.xls','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'.xlsx','application/vnd.ms-powerpoint':'.ppt','application/vnd.openxmlformats-officedocument.presentationml.presentation':'.pptx' }
+  return known[mime] || '.bin'
+}
+const ensureFileExtension = (name: string, fileType: string, mimeType: string) => {
+  const filename = safeFilename(name)
+  if (/\.[a-z0-9]{1,8}$/i.test(filename)) return filename
+  return `${filename}${extensionForType(fileType, mimeType)}`
+}
 
 function SchedulerApp() {
   const [jobs, setJobs] = useState<Job[]>([])
@@ -96,8 +109,7 @@ function SchedulerApp() {
   const [jobPhotosStatus, setJobPhotosStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle')
   const [viewingPhoto, setViewingPhoto] = useState<JobPhoto | null>(null)
   const [editorJob, setEditorJob] = useState<Job | null>(null)
-  const [storageReady, setStorageReady] = useState(false)
-  const [connection, setConnection] = useState<'demo' | 'live'>('demo')
+  const [connection, setConnection] = useState<'disconnected' | 'live'>('disconnected')
   const [connectionMessage, setConnectionMessage] = useState('')
   const [connectionCode, setConnectionCode] = useState('')
   const [personalCalendarCode, setPersonalCalendarCode] = useState('')
@@ -108,18 +120,7 @@ function SchedulerApp() {
   const [query, setQuery] = useState('')
   const [showUnallocated, setShowUnallocated] = useState(true)
   useEffect(() => { setUpcomingBookingsExpanded(false); setJobDetailTab('details') }, [selected?.id])
-  useEffect(() => { demoSchedulerApi.getSchedule().then(data => {
-    setStaff(data.staff)
-    try {
-      const saved = localStorage.getItem('alectrifix-scheduler-demo-jobs-v1')
-      setJobs(saved ? JSON.parse(saved) as Job[] : data.jobs)
-    } catch { setJobs(data.jobs) }
-    setStorageReady(true)
-  }) }, [])
-  useEffect(() => {
-    if (storageReady && connection === 'demo') localStorage.setItem('alectrifix-scheduler-demo-jobs-v1', JSON.stringify(jobs))
-  }, [jobs, storageReady, connection])
-
+  useEffect(() => { try { localStorage.removeItem('alectrifix-scheduler-demo-jobs-v1') } catch { /* Storage can be unavailable in private browsing. */ } }, [])
   const days = useMemo(() => {
     const count = range === 'Day' ? 1 : range === 'Week' ? 7 : 14
     const start = dateAt(offset)
@@ -137,7 +138,7 @@ function SchedulerApp() {
         return body as { staff: Staff[]; jobs: Job[] }
       })
       .then(data => { setStaff(data.staff); setJobs(data.jobs); setConnectionMessage('Connected · read-only ServiceM8 schedule') })
-      .catch(error => { setConnectionCode(''); setConnection('demo'); setConnectionMessage(error.message || 'Could not connect to ServiceM8.') })
+      .catch(error => { setConnectionCode(''); setConnection('disconnected'); setJobs([]); setStaff([]); setConnectionMessage(error.message || 'Could not connect to ServiceM8.') })
   }, [connection, connectionCode, days, scheduleRefresh])
   useEffect(() => {
     if (view !== 'Dispatch board' || !personalCalendarCode) return
@@ -252,7 +253,8 @@ function SchedulerApp() {
       const fetched = await Promise.all(entries.map(async (item, index) => {
         const response = await fetch(`/api/servicem8/job-${kind === 'photos' ? 'photo' : 'file'}/${encodeURIComponent(selected.serviceM8JobUuid!)}/${encodeURIComponent(item.uuid)}`, { headers: { 'X-Scheduler-Access-Code': connectionCode } })
         if (!response.ok) throw new Error('A file could not be downloaded.')
-        return { name: `${String(index+1).padStart(2,'0')}-${safeFilename(item.name)}`, blob: await response.blob() }
+        const blob = await response.blob()
+        return { name: `${String(index+1).padStart(2,'0')}-${ensureFileExtension(item.name, item.fileType, blob.type)}`, blob }
       }))
       const archive = await makeZip(fetched)
       saveBlob(archive, `${safeFilename(selected.jobNumber || selected.customer)}-${kind}.zip`)
@@ -264,7 +266,8 @@ function SchedulerApp() {
     try {
       const response = await fetch(`/api/servicem8/job-file/${encodeURIComponent(selected.serviceM8JobUuid)}/${encodeURIComponent(file.uuid)}`, { headers: { 'X-Scheduler-Access-Code': connectionCode } })
       if (!response.ok) throw new Error('Could not download this file.')
-      saveBlob(await response.blob(), safeFilename(file.name))
+      const blob = await response.blob()
+      saveBlob(blob, ensureFileExtension(file.name, file.fileType, blob.type))
     } catch { setConnectionMessage('Could not download this job file. Please try again.') }
   }
 
@@ -291,10 +294,7 @@ function SchedulerApp() {
     : `${fmtDay(days[0],{day:'numeric',month:'short'})} – ${fmtDay(days[days.length-1],{day:'numeric',month:'short',year:'numeric'})}`
   const filteredJobs = jobs.filter(j => `${j.title} ${j.customer} ${j.id}`.toLowerCase().includes(query.toLowerCase()))
   const unallocated = filteredJobs.filter(j => assignedStaff(j).length === 0)
-  const upcomingBookings = selected ? (connection === 'live' ? liveUpcomingBookings : jobs.filter(job => {
-    const sameCustomer = selected.companyUuid && job.companyUuid ? selected.companyUuid === job.companyUuid : job.customer === selected.customer
-    return sameCustomer && !job.isUnscheduled && job.id !== selected.id
-  })).filter(job => `${job.date} ${job.start}` > `${selected.date} ${selected.start || '00:00'}`).sort((a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`)) : []
+  const upcomingBookings = selected ? liveUpcomingBookings.filter(job => `${job.date} ${job.start}` > `${selected.date} ${selected.start || '00:00'}`).sort((a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`)) : []
   const shift = (step: number) => setOffset(n => n + step * (range === 'Day' ? 1 : range === 'Week' ? 7 : 14))
   const connectServiceM8 = async () => {
     try {
@@ -305,6 +305,9 @@ function SchedulerApp() {
       if (!accessCode) return
       setConnectionCode(accessCode)
       setLiveWritesEnabled(Boolean(result.writesEnabled))
+      setJobs([])
+      setStaff([])
+      setConnectionMessage('Connecting to ServiceM8…')
       setConnection('live')
       setOffset(0)
     } catch { setConnectionMessage('The local ServiceM8 backend is unavailable. Restart the app and try again.') }
@@ -329,26 +332,27 @@ function SchedulerApp() {
     setPersonalCalendarStatus('disconnected')
     setPersonalCalendarMessage('')
   }
-  const disconnectServiceM8 = async () => {
+  const disconnectServiceM8 = () => {
     setConnectionCode('')
-    setConnection('demo')
+    setConnection('disconnected')
     setLiveWritesEnabled(false)
     setCustomers([])
-    setConnectionMessage('Back in demo mode.')
-    const data = await demoSchedulerApi.getSchedule()
-    try { const saved = localStorage.getItem('alectrifix-scheduler-demo-jobs-v1'); setJobs(saved ? JSON.parse(saved) as Job[] : data.jobs) } catch { setJobs(data.jobs) }
-    setStaff(data.staff)
+    setJobs([])
+    setStaff([])
+    setSelected(null)
+    setEditorJob(null)
+    setConnectionMessage('Disconnected from ServiceM8. Connect to load the schedule.')
   }
   const createJob = () => {
-    if (connection === 'live' && !customers.length && !customersLoading) {
+    if (connection !== 'live') return
+    if (!customers.length && !customersLoading) {
       setCustomersLoading(true)
       fetch('/api/servicem8/customers', { headers: { 'X-Scheduler-Access-Code': connectionCode } })
         .then(async response => { const body = await response.json() as { customers: Customer[]; error?: string }; if (!response.ok) throw new Error(body.error || 'Could not load ServiceM8 customers.'); setCustomers(body.customers) })
         .catch(error => setConnectionMessage(error.message || 'Could not load ServiceM8 customers.'))
         .finally(() => setCustomersLoading(false))
     }
-    const id = connection === 'live' ? '' : 'DEMO-' + String(Date.now()).slice(-6)
-    setEditorJob({ id, jobNumber: id || undefined, title: '', customer: '', address: '', postcode: '', date: dayKey(days[0]), start: '09:00', duration: 60, status: 'Unallocated', notes: '', phone: '', color: '#f4e7d4', isUnscheduled: connection === 'live' })
+    setEditorJob({ id: '', title: '', customer: '', address: '', postcode: '', date: dayKey(days[0]), start: '09:00', duration: 60, status: 'Unallocated', notes: '', phone: '', color: '#f4e7d4', isUnscheduled: true })
   }
   const createCustomer = async (details: { name: string; address: string; postcode: string }): Promise<{ customer?: Customer; error?: string }> => {
     try {
@@ -360,10 +364,10 @@ function SchedulerApp() {
     } catch { return { error: 'Could not reach the local ServiceM8 backend. The customer was not confirmed as saved.' } }
   }
   const saveJob = async (job: Job): Promise<string | null> => {
-    if (connection === 'live') {
-      if (!liveWritesEnabled) return 'Live saving is still off while we review the ServiceM8 save flow.'
-      setSavingBooking(true)
-      try {
+    if (connection !== 'live') return 'Connect to ServiceM8 before saving a booking.'
+    if (!liveWritesEnabled) return 'Live saving is still disabled for this ServiceM8 connection.'
+    setSavingBooking(true)
+    try {
         const response = await fetch('/api/servicem8/booking', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Scheduler-Access-Code': connectionCode }, body: JSON.stringify({ mode: job.serviceM8JobUuid ? 'update' : 'create', jobUuid: job.serviceM8JobUuid, companyUuid: job.companyUuid, title: job.title, notes: job.notes, address: job.address, date: job.date, start: job.start, duration: job.duration, staffIds: assignedStaff(job), scheduleNow: !job.isUnscheduled, activityIds: job.activityIds || [] }) })
         const body = await response.json() as { error?: string; createdJobUuid?: string | null }
         if (!response.ok && body.createdJobUuid) {
@@ -374,13 +378,8 @@ function SchedulerApp() {
         if (!response.ok) return body.error || 'Could not save this ServiceM8 booking.'
         setEditorJob(null); setSelected(null); setScheduleRefresh(value => value + 1); setConnectionMessage('Booking saved to ServiceM8. The schedule is refreshing.')
         return null
-      } catch { return 'Could not reach the local ServiceM8 backend. The booking was not confirmed as saved.' }
-      finally { setSavingBooking(false) }
-    }
-    setJobs(current => current.some(item => item.id === job.id) ? current.map(item => item.id === job.id ? job : item) : [...current, job])
-    setSelected(null)
-    setEditorJob(null)
-    return null
+    } catch { return 'Could not reach the ServiceM8 backend. The booking was not confirmed as saved.' }
+    finally { setSavingBooking(false) }
   }
   const confirmScheduleChange = async () => {
     if (!pendingScheduleChange || savingBooking) return
@@ -393,17 +392,22 @@ function SchedulerApp() {
   const personalEventsForSelectedDay = personalCalendarEvents.filter(event => event.calendarDate === dayKey(days[0]))
   const personalCalendarDateLabel = fmtDay(days[0], { weekday: 'short', day: 'numeric', month: 'short' })
 
+  if (connection === 'disconnected') return <div className="app-shell">
+    <header className="topbar"><div className="brand"><div className="brand-mark">A</div><span>ALECTRIFIX</span><span className="brand-divider"/><b>Scheduler</b></div></header>
+    <main className="connection-gate"><div className="connection-gate-card"><div className="brand-mark">A</div><h1>Connect to ServiceM8</h1><p>This scheduler uses your live ServiceM8 jobs and staff. Connect to load your schedule and manage bookings.</p>{connectionMessage&&<div className="connection-message" role="status">{connectionMessage}</div>}<button className="primary-btn" onClick={connectServiceM8}><Check size={16}/> Connect ServiceM8</button></div></main>
+  </div>
+
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand"><div className="brand-mark">A</div><span>ALECTRIFIX</span><span className="brand-divider"/><b>Scheduler</b></div>
-      <div className="top-actions"><span className={`demo-pill ${connection==='live'?'live':''}`}><i/> {connection==='live'?(liveWritesEnabled?'SERVICEM8 · LIVE EDITS':'SERVICEM8 · READ ONLY'):'DEMO DATA'}</span><button className="connect-action" onClick={connection==='live'?disconnectServiceM8:connectServiceM8}>{connection==='live'?'Disconnect':'Connect ServiceM8'}</button><button className="icon-btn" aria-label="Notifications"><Bell size={18}/><i className="notification-dot"/></button><div className="user-avatar">MD</div><span className="user-name">Michael Durrant</span><ChevronDown size={15}/></div>
+      <div className="top-actions"><span className="connection-pill"><i/> {liveWritesEnabled?'SERVICEM8 · LIVE EDITS':'SERVICEM8 · READ ONLY'}</span><button className="connect-action" onClick={disconnectServiceM8}>Disconnect</button></div>
     </header>
     <main className="main-content">
-      <div className="page-heading"><div><div className="eyebrow">OPERATIONS <span>/</span> SCHEDULING</div><h1>Good morning, Michael <span className="wave">✳</span></h1><p>Here’s what’s happening across your team.</p></div><button className="primary-btn" onClick={createJob}><Plus size={17}/> {connection==='live'?'New ServiceM8 booking':'New job'}</button></div>
+      <div className="page-heading"><div><div className="eyebrow">SERVICEM8 <span>/</span> SCHEDULING</div><h1>Schedule</h1><p>Live jobs and staff from ServiceM8.</p></div><button className="primary-btn" onClick={createJob}><Plus size={17}/> New ServiceM8 booking</button></div>
       {connectionMessage&&<div className="connection-message" role="status">{connectionMessage}</div>}
       <section className="summary-row">
         <div className="summary-card"><div className="summary-icon green"><CalendarDays size={18}/></div><div><label>JOBS TODAY</label><strong>{jobs.filter(j=>j.date===dayKey(days[0])).length}</strong></div><span className="summary-note">scheduled</span></div>
-        <div className="summary-card"><div className="summary-icon lilac"><Users size={18}/></div><div><label>TEAM ON THE ROAD</label><strong>{staff.length}<small> / {staff.length}</small></strong></div><span className="summary-note">all available</span></div>
+        <div className="summary-card"><div className="summary-icon lilac"><Users size={18}/></div><div><label>TEAM ON THE ROAD</label><strong>{staff.length}<small> / {staff.length}</small></strong></div><span className="summary-note">ServiceM8 staff</span></div>
         <div className="summary-card"><div className="summary-icon amber"><Clock3 size={18}/></div><div><label>UNALLOCATED</label><strong>{unallocated.length}</strong></div><span className="summary-note attention">needs assigning</span></div>
       </section>
       <section className="scheduler-panel">
@@ -417,22 +421,21 @@ function SchedulerApp() {
         {view==='Staff planner' ? <div className={`schedule-grid ${range!=='Day'?'multi-day':''}`}>
           <div className="grid-head"><div className="staff-head">TEAM <span>({staff.length})</span></div>{days.map(d=><div key={dayKey(d)} className={`day-head ${dayKey(d)===dayKey(baseDate)?'is-today':''}`}><span>{fmtDay(d,{weekday:'short'}).toUpperCase()}</span><strong>{fmtDay(d,{day:'numeric'})}</strong></div>)}</div>
           {staff.map(person=><div className="staff-row" key={person.id}><div className="staff-cell"><div className="staff-avatar" style={{background:person.color}}>{person.initials}</div><div><b>{person.name}</b><span>{person.role}</span></div><button aria-label={`More options for ${person.name}`}><MoreHorizontal size={17}/></button></div>{days.map(d=><div key={dayKey(d)} className="day-cell"><div className="day-cell-jobs">{filteredJobs.filter(j=>assignedStaff(j).includes(person.id)&&j.date===dayKey(d)).map(j=><JobCard key={j.id} job={j} onClick={()=>setSelected(j)}/>)}</div></div>)}</div>)}
-        </div> : <div className="dispatch-board"><div className="dispatch-staff-col"><div className="dispatch-head">TEAM</div><div className="dispatch-calendar-person"><div><b>iCloud</b></div><button type="button" onClick={personalCalendarStatus==='connected'?disconnectPersonalCalendar:connectPersonalCalendar}>{personalCalendarStatus==='connected'?'Disconnect':personalCalendarCode?'Refresh':'Connect'}</button></div>{staff.map(p=><div className="dispatch-person" key={p.id} title={p.name} aria-label={`Staff: ${p.name}`}><div className="staff-avatar" style={{background:p.color}}>{p.initials}</div></div>)}</div><div className="dispatch-scroll"><div className="dispatch-timeline">{hourSlots.map(h=><div key={h}>{timeLabel(h)}</div>)}<div>17:00</div></div><div className="dispatch-calendar-lane">{hourSlots.map(h=><i key={h}/>)}{personalCalendarStatus==='loading'&&<span className="calendar-lane-message">Loading iCloud calendar…</span>}{personalCalendarStatus==='error'&&<span className="calendar-lane-message error">{personalCalendarMessage}</span>}{personalCalendarStatus==='disconnected'&&<span className="calendar-lane-message">Connect your personal calendar to see events</span>}{personalCalendarStatus==='connected'&&personalEventsForSelectedDay.length===0&&<span className="calendar-lane-message">No events from this feed on {personalCalendarDateLabel}</span>}{personalEventsForSelectedDay.map(event=>{const startMinute=event.allDay?420:event.startMinute;const endMinute=event.allDay?1020:(event.endCalendarDate>event.calendarDate?1020:event.endMinute);if(event.allDay)return <div className="personal-calendar-event all-day" key={event.id} title={event.title}><b>All day</b><span>{event.title}</span></div>;if(endMinute<=420||startMinute>=1020)return null;const visibleStart=Math.max(420,startMinute),visibleEnd=Math.min(1020,Math.max(visibleStart+15,endMinute));return <div className="personal-calendar-event" key={event.id} style={{left:`${(visibleStart-420)/600*100}%`,width:`${Math.max((visibleEnd-visibleStart)/600*100,3)}%`}} title={event.title}><b>{`${String(Math.floor(event.startMinute/60)).padStart(2,'0')}:${String(event.startMinute%60).padStart(2,'0')}`}</b><span>{event.title}</span></div>})}</div>{staff.map(person=><div className="dispatch-lane" key={person.id} data-staff-id={person.id}>{hourSlots.map(h=><i key={h}/ >)}{filteredJobs.filter(j=>assignedStaff(j).includes(person.id)&&j.date===dayKey(days[0])).map(j=><DispatchJob key={`${j.id}-${person.id}`} job={j} sourceStaffId={person.id} editable={connection==='demo'||liveWritesEnabled} onClick={()=>setSelected(j)} onPropose={change=>{setScheduleChangeError('');setPendingScheduleChange(change)}} />)}</div>)}</div></div>}
+        </div> : <div className="dispatch-board"><div className="dispatch-staff-col"><div className="dispatch-head">TEAM</div><div className="dispatch-calendar-person"><div><b>iCloud</b></div><button type="button" onClick={personalCalendarStatus==='connected'?disconnectPersonalCalendar:connectPersonalCalendar}>{personalCalendarStatus==='connected'?'Disconnect':personalCalendarCode?'Refresh':'Connect'}</button></div>{staff.map(p=><div className="dispatch-person" key={p.id} title={p.name} aria-label={`Staff: ${p.name}`}><div className="staff-avatar" style={{background:p.color}}>{p.initials}</div></div>)}</div><div className="dispatch-scroll"><div className="dispatch-timeline">{hourSlots.map(h=><div key={h}>{timeLabel(h)}</div>)}<div>17:00</div></div><div className="dispatch-calendar-lane">{hourSlots.map(h=><i key={h}/>)}{personalCalendarStatus==='loading'&&<span className="calendar-lane-message">Loading iCloud calendar…</span>}{personalCalendarStatus==='error'&&<span className="calendar-lane-message error">{personalCalendarMessage}</span>}{personalCalendarStatus==='disconnected'&&<span className="calendar-lane-message">Connect your personal calendar to see events</span>}{personalCalendarStatus==='connected'&&personalEventsForSelectedDay.length===0&&<span className="calendar-lane-message">No events from this feed on {personalCalendarDateLabel}</span>}{personalEventsForSelectedDay.map(event=>{const startMinute=event.allDay?420:event.startMinute;const endMinute=event.allDay?1020:(event.endCalendarDate>event.calendarDate?1020:event.endMinute);if(event.allDay)return <div className="personal-calendar-event all-day" key={event.id} title={event.title}><b>All day</b><span>{event.title}</span></div>;if(endMinute<=420||startMinute>=1020)return null;const visibleStart=Math.max(420,startMinute),visibleEnd=Math.min(1020,Math.max(visibleStart+15,endMinute));return <div className="personal-calendar-event" key={event.id} style={{left:`${(visibleStart-420)/600*100}%`,width:`${Math.max((visibleEnd-visibleStart)/600*100,3)}%`}} title={event.title}><b>{`${String(Math.floor(event.startMinute/60)).padStart(2,'0')}:${String(event.startMinute%60).padStart(2,'0')}`}</b><span>{event.title}</span></div>})}</div>{staff.map(person=><div className="dispatch-lane" key={person.id} data-staff-id={person.id}>{hourSlots.map(h=><i key={h}/>)}{filteredJobs.filter(j=>assignedStaff(j).includes(person.id)&&j.date===dayKey(days[0])).map(j=><DispatchJob key={`${j.id}-${person.id}`} job={j} sourceStaffId={person.id} editable={liveWritesEnabled} onClick={()=>setSelected(j)} onPropose={change=>{setScheduleChangeError('');setPendingScheduleChange(change)}} />)}</div>)}</div></div>}
         <button className="unallocated-toggle" onClick={()=>setShowUnallocated(!showUnallocated)}><span className="toggle-chevron">{showUnallocated?'⌄':'›'}</span><b>Unallocated jobs</b><span className="count-badge">{unallocated.length}</span><span className="unallocated-help">Jobs waiting to be assigned to a team member</span><Plus size={16}/></button>
         {showUnallocated&&<div className="unallocated-list">{unallocated.map(j=><button key={j.id} className="unallocated-card" onClick={()=>setSelected(j)}><span className="unallocated-icon"><CalendarDays size={16}/></span><span><b>{j.customer}</b><small>{j.title} · {j.isUnscheduled?'Not scheduled':j.start}{j.jobNumber&&` · ${j.jobNumber}`}</small></span><span className="unallocated-date">{j.isUnscheduled?'Job date · ':''}{fmtDay(new Date(`${j.date}T12:00:00`),{weekday:'short',day:'numeric',month:'short'})}</span><span className="assign-label">{j.isUnscheduled?'Schedule':'Assign'} <ArrowRight size={13}/></span></button>)}{unallocated.length===0&&<p className="empty-state">Nothing waiting to be assigned.</p>}</div>}
       </section>
-      <footer className="page-foot"><span><i/> All changes saved</span><span>{connection==='live'?(liveWritesEnabled?'ServiceM8 · live editing enabled':'ServiceM8 · live changes disabled'):'Scheduler prototype · Demo jobs only'}</span></footer>
+      <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>{liveWritesEnabled?'Live editing enabled':'Read only · live changes disabled'}</span></footer>
     </main>
     {pendingScheduleChange&&<div className="schedule-confirm-backdrop" onClick={()=>{if(!savingBooking){setPendingScheduleChange(null);setScheduleChangeError('')}}}><section className="schedule-confirm-panel" role="dialog" aria-modal="true" aria-labelledby="schedule-confirm-title" onClick={event=>event.stopPropagation()}><div className="schedule-confirm-heading"><div><span className="eyebrow">DISPATCH BOARD</span><h2 id="schedule-confirm-title">Confirm booking change</h2></div><button className="icon-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} aria-label="Cancel booking change" disabled={savingBooking}><X size={19}/></button></div><p className="schedule-confirm-job"><b>{pendingScheduleChange.updated.customer}</b><span>{pendingScheduleChange.updated.title}{pendingScheduleChange.updated.jobNumber&&` · ${pendingScheduleChange.updated.jobNumber}`}</span></p><div className="schedule-confirm-change"><div><label>FROM</label><b>{formatDispatchChange(pendingScheduleChange.original,staff)}</b></div><ArrowRight size={17}/><div><label>TO</label><b>{formatDispatchChange(pendingScheduleChange.updated,staff)}</b></div></div>{scheduleChangeError&&<p className="schedule-confirm-error" role="alert">{scheduleChangeError}</p>}<div className="schedule-confirm-actions"><button className="schedule-cancel-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} disabled={savingBooking}>Cancel</button><button className="primary-btn" onClick={()=>void confirmScheduleChange()} disabled={savingBooking}>{savingBooking?'Saving…':'Confirm change'}</button></div></section></div>}
     {selected&&<div className="modal-backdrop" onClick={()=>setSelected(null)}><aside className="detail-panel" onClick={e=>e.stopPropagation()}><div className="detail-top"><span className="eyebrow">JOB DETAILS</span><button className="icon-btn" onClick={()=>setSelected(null)} aria-label="Close details"><X size={19}/></button></div><div className="job-detail-tabs" role="tablist" aria-label="Job information"><button role="tab" aria-selected={jobDetailTab==='details'} className={jobDetailTab==='details'?'active':''} onClick={()=>setJobDetailTab('details')}>Job details</button><button role="tab" aria-selected={jobDetailTab==='costings'} className={jobDetailTab==='costings'?'active':''} onClick={()=>setJobDetailTab('costings')}>Costings</button></div><div className="detail-tab-content" hidden={jobDetailTab==='costings'}><div className="detail-title"><span className={`status-tag ${selected.status.toLowerCase().replace(' ','-')}`}><i/>{selected.status}</span><h2>{selected.customer}</h2><p>{selected.title}</p>{selected.jobNumber&&<span className="detail-job-number">Job number · {selected.jobNumber}</span>}</div><div className="detail-section"><label>CUSTOMER DETAILS</label><div className="detail-line"><MapPin size={17}/><span>{selected.address}<br/>{selected.postcode}</span></div><div className="detail-line"><Phone size={17}/><span>{selected.phone}</span></div></div><div className="detail-section"><label>THIS BOOKING</label>{selected.isUnscheduled?<div className="detail-line"><CalendarDays size={17}/><span>Not scheduled<br/>Job date · {fmtDay(new Date(`${selected.date}T12:00:00`),{weekday:'long',day:'numeric',month:'long'})}</span></div>:<><div className="detail-line"><CalendarDays size={17}/><span>{fmtDay(new Date(`${selected.date}T12:00:00`),{weekday:'long',day:'numeric',month:'long'})}</span></div><div className="detail-line"><Clock3 size={17}/><span>{selected.start} · {selected.duration >= 60 ? `${Math.floor(selected.duration/60)}h${selected.duration%60?` ${selected.duration%60}m`:''}` : `${selected.duration} min`}</span></div><div className="detail-line"><Users size={17}/><span>{(assignedStaff(selected).map(id=>staff.find(s=>s.id===id)?.name).filter(Boolean).join(', ')||'Unallocated')}</span></div></>}<button className="primary-btn detail-action" onClick={()=>{setEditorJob(selected);setSelected(null)}}><Check size={16}/> Edit booking</button></div><div className="detail-section"><label>UPCOMING BOOKINGS</label>{connection==='live'&&liveUpcomingBookingsStatus==='loading'?<p className="notes">Loading upcoming bookings…</p>:connection==='live'&&liveUpcomingBookingsStatus==='error'?<p className="notes">Could not load upcoming bookings.</p>:upcomingBookings.length?<><div className="upcoming-booking-list">{upcomingBookings.slice(0,upcomingBookingsExpanded?undefined:1).map(booking=><button className="upcoming-booking" key={booking.id} onClick={()=>{setSelected(booking);setUpcomingBookingsExpanded(false)}}><span className="upcoming-booking-date">{fmtDay(new Date(`${booking.date}T12:00:00`),{weekday:'short',day:'numeric',month:'short'})}{booking.start&&` · ${booking.start}`}</span><span className="upcoming-booking-title">{booking.title}</span>{booking.jobNumber&&<small>{booking.jobNumber}</small>}</button>)}</div>{upcomingBookings.length>1&&<div className="detail-expand-controls"><button className="notes-toggle" aria-expanded={upcomingBookingsExpanded} onClick={()=>setUpcomingBookingsExpanded(value=>!value)}>{upcomingBookingsExpanded?'Show fewer bookings':`Show all ${upcomingBookings.length} bookings`}</button></div>}</>:<p className="notes">No upcoming bookings for this job.</p>}</div><div className="detail-section"><label>{connection==='live'?'JOB DIARY':'JOB NOTES'}</label>{connection==='live'?diaryNoteStatus==='loading'?<p className="notes">Loading job diary…</p>:diaryNoteStatus==='error'?<p className="notes">Could not load the job diary.</p>:diaryNotes.length?<><div className="diary-note-item"><p className="notes">{diaryNotes[0].note}</p><p className="note-date">Added {fmtTimestamp(diaryNotes[0].createDate)}{diaryNotes[0].authorStaffUuid&&<> · By {staff.find(person=>person.id===diaryNotes[0].authorStaffUuid)?.name||'staff member'}</>}</p></div>{diaryNotesExpanded&&diaryNotes.slice(1,1+diaryNotesVisibleCount).map((item,index)=><div className="diary-note-item older-note" key={`${item.createDate}-${index}`}><p className="notes">{item.note}</p><p className="note-date">Added {fmtTimestamp(item.createDate)}{item.authorStaffUuid&&<> · By {staff.find(person=>person.id===item.authorStaffUuid)?.name||'staff member'}</>}</p></div>)}{(diaryNotes.length>1||diaryNotesNextCursor)&&<div className="diary-note-controls">{!diaryNotesExpanded?<button className="notes-toggle" onClick={()=>{setDiaryNotesExpanded(true);setDiaryNotesVisibleCount(Math.min(10,Math.max(0,diaryNotes.length-1)))}}>Show earlier notes</button>:<><button className="notes-toggle" onClick={()=>{setDiaryNotesExpanded(false);setDiaryNotesVisibleCount(0)}}>Collapse notes</button>{(diaryNotesVisibleCount<diaryNotes.length-1||diaryNotesNextCursor)&&<button className="notes-toggle" onClick={revealMoreDiaryNotes} disabled={diaryNotesMoreLoading}>{diaryNotesMoreLoading?'Loading…':'Show 10 more'}</button>}</>}</div>}</>:<p className="notes">No notes found in the job diary.</p>:<p className="notes">{selected.notes}</p>}</div><div className="detail-section"><div className="attachment-heading"><label>JOB FILES</label>{connection==='live'&&jobFiles.length>0&&<button className="download-button" onClick={()=>void downloadBundle('files')} disabled={downloading!==null}><Download size={14}/>{downloading==='files'?'Preparing…':'Download all'}</button>}</div>{connection!=='live'?<p className="notes">Files are available when connected to ServiceM8.</p>:jobFilesStatus==='loading'?<p className="notes">Loading job files…</p>:jobFilesStatus==='error'?<p className="notes">Could not load job attachments.</p>:jobFiles.length?<><div className="job-file-list">{jobFiles.slice(0,jobFilesExpanded?jobFiles.length:4).map(file=><div className="job-file-row" key={file.uuid}><FileText size={18}/><div className="job-file-info"><b>{file.name}</b><small>{file.timestamp&&<>Added {fmtTimestamp(file.timestamp)}</>}{file.timestamp&&file.authorStaffUuid&&<> · </>}{file.authorStaffUuid&&<>By {staff.find(person=>person.id===file.authorStaffUuid)?.name||'staff member'}</>}</small></div><button className="file-download" aria-label={`Download ${file.name}`} onClick={()=>void downloadOneFile(file)}><Download size={16}/></button></div>)}</div>{jobFiles.length>4&&<div className="detail-expand-controls"><button className="notes-toggle" aria-expanded={jobFilesExpanded} onClick={()=>setJobFilesExpanded(value=>!value)}>{jobFilesExpanded?'Show fewer files':`Show all ${jobFiles.length} files`}</button></div>}</>:<p className="notes">No other files found for this job.</p>}</div><div className="detail-section"><div className="attachment-heading"><label>JOB PHOTOS</label>{connection==='live'&&jobPhotos.length>0&&<button className="download-button" onClick={()=>void downloadBundle('photos')} disabled={downloading!==null}><Download size={14}/>{downloading==='photos'?'Preparing…':'Download all'}</button>}</div>{connection!=='live'?<p className="notes">Photos are available when connected to ServiceM8.</p>:jobPhotosStatus==='loading'?<p className="notes">Loading job photos…</p>:jobPhotosStatus==='error'?<p className="notes">Could not load photos. Check that the ServiceM8 API key can read job photos.</p>:jobPhotos.length?<><div className="photo-grid">{jobPhotos.slice(0,jobPhotosExpanded?jobPhotos.length:4).map(photo=><button key={photo.uuid} className="photo-tile" onClick={()=>setViewingPhoto(photo)}><img src={photo.url} alt={photo.name}/><span>{photo.name}</span>{(photo.timestamp||photo.authorStaffUuid)&&<small>{photo.timestamp&&<>Added {fmtTimestamp(photo.timestamp)}</>}{photo.timestamp&&photo.authorStaffUuid&&<> · </>}{photo.authorStaffUuid&&<>By {staff.find(person=>person.id===photo.authorStaffUuid)?.name||'staff member'}</>}</small>}</button>)}</div>{jobPhotos.length>4&&<div className="detail-expand-controls"><button className="notes-toggle" aria-expanded={jobPhotosExpanded} onClick={()=>setJobPhotosExpanded(value=>!value)}>{jobPhotosExpanded?'Show fewer photos':`Show all ${jobPhotos.length} photos`}</button></div>}</>:<p className="notes">No photos found for this job.</p>}</div></div>{jobDetailTab==='costings'&&<JobCostings key={selected.serviceM8JobUuid || selected.id} job={selected} connection={connection} connectionCode={connectionCode} staff={staff}/>}</aside></div>}
     {viewingPhoto&&<div className="photo-lightbox" onClick={()=>setViewingPhoto(null)}><button className="icon-btn" aria-label="Close photo" onClick={()=>setViewingPhoto(null)}><X size={22}/></button>{jobPhotos.length>1&&<button className="photo-nav previous" aria-label="Previous photo" disabled={jobPhotos.findIndex(photo=>photo.uuid===viewingPhoto.uuid)===0} onClick={event=>{event.stopPropagation();const index=jobPhotos.findIndex(photo=>photo.uuid===viewingPhoto.uuid);if(index>0)setViewingPhoto(jobPhotos[index-1])}}><ArrowLeft size={23}/></button>}<img src={viewingPhoto.url} alt={viewingPhoto.name} onClick={event=>event.stopPropagation()}/>{jobPhotos.length>1&&<button className="photo-nav next" aria-label="Next photo" disabled={jobPhotos.findIndex(photo=>photo.uuid===viewingPhoto.uuid)===jobPhotos.length-1} onClick={event=>{event.stopPropagation();const index=jobPhotos.findIndex(photo=>photo.uuid===viewingPhoto.uuid);if(index<jobPhotos.length-1)setViewingPhoto(jobPhotos[index+1])}}><ArrowRight size={23}/></button>}<span>{viewingPhoto.name}{jobPhotos.length>1&&` · ${jobPhotos.findIndex(photo=>photo.uuid===viewingPhoto.uuid)+1} of ${jobPhotos.length}`}{viewingPhoto.timestamp&&<> · Added {fmtTimestamp(viewingPhoto.timestamp)}</>}{viewingPhoto.authorStaffUuid&&<> · By {staff.find(person=>person.id===viewingPhoto.authorStaffUuid)?.name||'staff member'}</>}</span></div>}
-    {editorJob&&<JobEditor job={editorJob} staff={staff} customers={customers} customersLoading={customersLoading} live={connection==='live'} writesEnabled={liveWritesEnabled} saving={savingBooking} onCancel={()=>setEditorJob(null)} onSave={saveJob} onCreateCustomer={createCustomer}/>}
-    <nav className="mobile-nav"><button className="selected"><CalendarDays size={18}/><span>Schedule</span></button><button><Users size={18}/><span>Team</span></button><button><Search size={18}/><span>Search</span></button><button><Menu size={18}/><span>More</span></button></nav>
+    {editorJob&&<JobEditor job={editorJob} staff={staff} customers={customers} customersLoading={customersLoading} writesEnabled={liveWritesEnabled} saving={savingBooking} onCancel={()=>setEditorJob(null)} onSave={saveJob} onCreateCustomer={createCustomer}/>}
   </div>
 }
 
 
-function JobCostings({ job, connection, connectionCode, staff }: { job: Job; connection: 'demo'|'live'; connectionCode: string; staff: Staff[] }) {
+function JobCostings({ job, connection, connectionCode, staff }: { job: Job; connection: 'live'; connectionCode: string; staff: Staff[] }) {
   type MiscCost = { id: string; amount: number }
   type CostAdjustments = { includedInvoiceUuids: string[]; miscCosts: MiscCost[]; materialMarkup?: string }
   const storageKey = `alectrifix-costings-adjustments-v1-${job.serviceM8JobUuid || job.id}`
@@ -629,10 +632,10 @@ function JobCard({job,onClick}:{job:Job;onClick:()=>void}) {
 }
 
 
-function JobEditor({job,staff,customers,customersLoading,live,writesEnabled,saving,onCancel,onSave,onCreateCustomer}:{job:Job;staff:Staff[];customers:Customer[];customersLoading:boolean;live:boolean;writesEnabled:boolean;saving:boolean;onCancel:()=>void;onSave:(job:Job)=>Promise<string|null>;onCreateCustomer:(details:{name:string;address:string;postcode:string})=>Promise<{customer?:Customer;error?:string}>}) {
+function JobEditor({job,staff,customers,customersLoading,writesEnabled,saving,onCancel,onSave,onCreateCustomer}:{job:Job;staff:Staff[];customers:Customer[];customersLoading:boolean;writesEnabled:boolean;saving:boolean;onCancel:()=>void;onSave:(job:Job)=>Promise<string|null>;onCreateCustomer:(details:{name:string;address:string;postcode:string})=>Promise<{customer?:Customer;error?:string}>}) {
   const [draft,setDraft]=useState<Job>(job)
   const [staffIds,setStaffIds]=useState<string[]>(assignedStaff(job))
-  const [scheduleNow,setScheduleNow]=useState(!live||!job.isUnscheduled)
+  const [scheduleNow,setScheduleNow]=useState(!job.isUnscheduled)
   const [error,setError]=useState('')
   const [customerQuery,setCustomerQuery]=useState('')
   const [customerSuggestionsOpen,setCustomerSuggestionsOpen]=useState(false)
@@ -653,9 +656,9 @@ function JobEditor({job,staff,customers,customersLoading,live,writesEnabled,savi
   }
   const submit=async(event:React.FormEvent<HTMLFormElement>)=>{
     event.preventDefault(); setError('')
-    if(live&&(!draft.companyUuid||(scheduleNow&&!staffIds.length))){setError(scheduleNow?'Choose a customer and assign at least one staff member.':'Choose a ServiceM8 customer.');return}
+    if(!draft.companyUuid||(scheduleNow&&!staffIds.length)){setError(scheduleNow?'Choose a customer and assign at least one staff member.':'Choose a ServiceM8 customer.');return}
     setSubmitting(true)
-    const failure=await onSave({...draft,isUnscheduled:live&&!scheduleNow,staffIds:scheduleNow?staffIds:[],staffId:scheduleNow&&staffIds.length===1?staffIds[0]:undefined,status:scheduleNow&&staffIds.length?(draft.status==='Unallocated'?'Confirmed':draft.status):'Unallocated'})
+    const failure=await onSave({...draft,isUnscheduled:!scheduleNow,staffIds:scheduleNow?staffIds:[],staffId:scheduleNow&&staffIds.length===1?staffIds[0]:undefined,status:scheduleNow&&staffIds.length?(draft.status==='Unallocated'?'Confirmed':draft.status):'Unallocated'})
     if(failure)setError(failure)
     setSubmitting(false)
   }
@@ -672,25 +675,22 @@ function JobEditor({job,staff,customers,customersLoading,live,writesEnabled,savi
     setCreatingCustomer(false)
   }
   return <div className="modal-backdrop editor-backdrop" onClick={onCancel}><section className="job-editor" role="dialog" aria-modal="true" aria-labelledby="editor-title" onClick={e=>e.stopPropagation()}>
-    <div className="editor-heading"><div><span className="eyebrow">{live?'SERVICEM8':'SCHEDULER'} <span>/</span> {live?'BOOKING':'DEMO BOOKING'}</span><h2 id="editor-title">{isNew?'Create booking':'Edit booking'}</h2></div><button type="button" className="icon-btn" onClick={onCancel} aria-label="Close"><X size={19}/></button></div>
-    {live&&!writesEnabled&&<p className="save-review-note">This form is ready to review, but saving to ServiceM8 is switched off until you approve live changes.</p>}
-    {live&&isNew&&!customers.length&&<p className="save-review-note">{customersLoading?'Loading existing ServiceM8 customers…':'No customers loaded yet. Close and choose New ServiceM8 booking again to reload the list.'}</p>}
+    <div className="editor-heading"><div><span className="eyebrow">SERVICEM8 <span>/</span> BOOKING</span><h2 id="editor-title">{isNew?'Create booking':'Edit booking'}</h2></div><button type="button" className="icon-btn" onClick={onCancel} aria-label="Close"><X size={19}/></button></div>
+    {!writesEnabled&&<p className="save-review-note">Live saving to ServiceM8 is disabled for this app.</p>}
+    {isNew&&!customers.length&&<p className="save-review-note">{customersLoading?'Loading existing ServiceM8 customers…':'No customers loaded yet. Close and choose New ServiceM8 booking again to reload the list.'}</p>}
     <form onSubmit={submit}>
-      <div className="form-grid">{live&&<label className="schedule-choice form-wide"><input type="checkbox" checked={scheduleNow} onChange={e=>setScheduleNow(e.target.checked)}/><span><b>Schedule this job now</b><small>Turn this off to create or keep the job without a booking.</small></span></label>}<label className="form-wide">Job description<input required autoFocus value={draft.title} onChange={e=>change('title',e.target.value)} placeholder="e.g. Consumer unit upgrade"/></label>
-        {live&&isNew?<div className="form-wide customer-field"><label>{customerMode==='existing'?'Existing customer':'New customer'}</label>{customerMode==='existing'?<><div className="customer-combobox"><input type="search" role="combobox" aria-autocomplete="list" aria-expanded={customerSuggestionsOpen} aria-controls="customer-suggestions" value={customerQuery} onFocus={()=>setCustomerSuggestionsOpen(true)} onKeyDown={e=>{if(e.key==='Escape')setCustomerSuggestionsOpen(false)}} onChange={e=>{setCustomerQuery(e.target.value);setCustomerSuggestionsOpen(true);setDraft(current=>({...current,companyUuid:undefined,customer:'',phone:'',address:'',postcode:''}))}} placeholder="Start typing a customer name…"/>{customerSuggestionsOpen&&customerQuery.trim()&&<div className="customer-suggestions" id="customer-suggestions" role="listbox">{customers.filter(customer=>customer.name.toLowerCase().includes(customerQuery.trim().toLowerCase())).slice(0,8).map(customer=><button type="button" role="option" aria-selected={draft.companyUuid===customer.uuid} key={customer.uuid} onClick={()=>chooseCustomer(customer.uuid)}><b>{customer.name}</b>{customer.address&&<small>{customer.address}</small>}</button>)}{customers.filter(customer=>customer.name.toLowerCase().includes(customerQuery.trim().toLowerCase())).length===0&&<p>No matching customers</p>}</div>}</div>{draft.companyUuid&&<small className="customer-selected">Selected: {draft.customer}</small>}<button type="button" className="customer-mode-button" onClick={()=>{setCustomerMode('new');setCustomerSuggestionsOpen(false);setError('')}}>+ Create a new customer</button></>:<><input required value={newCustomerName} onChange={e=>setNewCustomerName(e.target.value)} placeholder="Customer or company name"/><div className="new-customer-address"><input value={newCustomerAddress} onChange={e=>setNewCustomerAddress(e.target.value)} placeholder="Street address"/><input value={newCustomerPostcode} onChange={e=>setNewCustomerPostcode(e.target.value)} placeholder="Postcode"/></div><div className="new-customer-actions"><button type="button" className="customer-mode-button" onClick={()=>setCustomerMode('existing')}>Back to existing customers</button><button type="button" className="customer-create-button" disabled={!writesEnabled||creatingCustomer} onClick={()=>void submitCustomer()}>{creatingCustomer?'Creating…':'Create customer'}</button></div></>}</div>:<label>Customer name<input required value={draft.customer} readOnly={live} onChange={e=>change('customer',e.target.value)} placeholder="Customer name"/></label>}
-        {!live&&<label>Phone<input type="tel" value={draft.phone} onChange={e=>change('phone',e.target.value)} placeholder="Contact number"/></label>}
+      <div className="form-grid"><label className="schedule-choice form-wide"><input type="checkbox" checked={scheduleNow} onChange={e=>setScheduleNow(e.target.checked)}/><span><b>Schedule this job now</b><small>Turn this off to create or keep the job without a booking.</small></span></label><label className="form-wide">Job description<input required autoFocus value={draft.title} onChange={e=>change('title',e.target.value)} placeholder="e.g. Consumer unit upgrade"/></label>
+        {isNew?<div className="form-wide customer-field"><label>{customerMode==='existing'?'Existing customer':'New customer'}</label>{customerMode==='existing'?<><div className="customer-combobox"><input type="search" role="combobox" aria-autocomplete="list" aria-expanded={customerSuggestionsOpen} aria-controls="customer-suggestions" value={customerQuery} onFocus={()=>setCustomerSuggestionsOpen(true)} onKeyDown={e=>{if(e.key==='Escape')setCustomerSuggestionsOpen(false)}} onChange={e=>{setCustomerQuery(e.target.value);setCustomerSuggestionsOpen(true);setDraft(current=>({...current,companyUuid:undefined,customer:'',phone:'',address:'',postcode:''}))}} placeholder="Start typing a customer name…"/>{customerSuggestionsOpen&&customerQuery.trim()&&<div className="customer-suggestions" id="customer-suggestions" role="listbox">{customers.filter(customer=>customer.name.toLowerCase().includes(customerQuery.trim().toLowerCase())).slice(0,8).map(customer=><button type="button" role="option" aria-selected={draft.companyUuid===customer.uuid} key={customer.uuid} onClick={()=>chooseCustomer(customer.uuid)}><b>{customer.name}</b>{customer.address&&<small>{customer.address}</small>}</button>)}{customers.filter(customer=>customer.name.toLowerCase().includes(customerQuery.trim().toLowerCase())).length===0&&<p>No matching customers</p>}</div>}</div>{draft.companyUuid&&<small className="customer-selected">Selected: {draft.customer}</small>}<button type="button" className="customer-mode-button" onClick={()=>{setCustomerMode('new');setCustomerSuggestionsOpen(false);setError('')}}>+ Create a new customer</button></>:<><input required value={newCustomerName} onChange={e=>setNewCustomerName(e.target.value)} placeholder="Customer or company name"/><div className="new-customer-address"><input value={newCustomerAddress} onChange={e=>setNewCustomerAddress(e.target.value)} placeholder="Street address"/><input value={newCustomerPostcode} onChange={e=>setNewCustomerPostcode(e.target.value)} placeholder="Postcode"/></div><div className="new-customer-actions"><button type="button" className="customer-mode-button" onClick={()=>setCustomerMode('existing')}>Back to existing customers</button><button type="button" className="customer-create-button" disabled={!writesEnabled||creatingCustomer} onClick={()=>void submitCustomer()}>{creatingCustomer?'Creating…':'Create customer'}</button></div></>}</div>:<label>Customer name<input required value={draft.customer} readOnly onChange={e=>change('customer',e.target.value)} placeholder="Customer name"/></label>}
         <label className="form-wide">Job address<input value={draft.address} onChange={e=>change('address',e.target.value)} placeholder="Street address"/></label>
-        {!live&&<label>Postcode<input value={draft.postcode} onChange={e=>change('postcode',e.target.value)} placeholder="Postcode"/></label>}
-        {(!live||scheduleNow)&&<fieldset className="staff-picker form-wide"><legend>Assign staff <span>Select everyone booked on this job</span></legend><div className="staff-picker-list">{staff.map(person=><label key={person.id} className={staffIds.includes(person.id)?'checked':''}><input type="checkbox" checked={staffIds.includes(person.id)} onChange={()=>toggleStaff(person.id)}/><span className="picker-avatar" style={{background:person.color}}>{person.initials}</span><span>{person.name}<small>{person.role}</small></span></label>)}</div>{staffIds.length===0&&<small className="unallocated-hint">{live?'Assign at least one staff member to schedule this booking.':'No staff selected · this job will remain unallocated'}</small>}</fieldset>}
-        <label>{live&&!scheduleNow?'Job date':'Date'}<input required type="date" value={draft.date} onChange={e=>change('date',e.target.value)}/></label>
-        {(!live||scheduleNow)&&<><label>Start time<input required type="time" value={draft.start} onChange={e=>change('start',e.target.value)}/></label>
+        {scheduleNow&&<fieldset className="staff-picker form-wide"><legend>Assign staff <span>Select everyone booked on this job</span></legend><div className="staff-picker-list">{staff.map(person=><label key={person.id} className={staffIds.includes(person.id)?'checked':''}><input type="checkbox" checked={staffIds.includes(person.id)} onChange={()=>toggleStaff(person.id)}/><span className="picker-avatar" style={{background:person.color}}>{person.initials}</span><span>{person.name}<small>{person.role}</small></span></label>)}</div>{staffIds.length===0&&<small className="unallocated-hint">Assign at least one staff member to schedule this booking.</small>}</fieldset>}
+        <label>Job date<input required type="date" value={draft.date} onChange={e=>change('date',e.target.value)}/></label>
+        {scheduleNow&&<><label>Start time<input required type="time" value={draft.start} onChange={e=>change('start',e.target.value)}/></label>
         <label>Duration<select value={draft.duration} onChange={e=>change('duration',Number(e.target.value))}><option value={30}>30 minutes</option><option value={60}>1 hour</option><option value={90}>1.5 hours</option><option value={120}>2 hours</option><option value={150}>2.5 hours</option><option value={180}>3 hours</option><option value={240}>4 hours</option><option value={300}>5 hours</option><option value={360}>6 hours</option><option value={420}>7 hours</option><option value={480}>8 hours</option><option value={540}>9 hours</option><option value={600}>10 hours</option><option value={660}>11 hours</option><option value={720}>12 hours</option></select></label>
         </>}
-        {!live&&<label>Status<select value={draft.status} onChange={e=>change('status',e.target.value as JobStatus)}><option>Confirmed</option><option>In progress</option><option>Needs parts</option><option>Unallocated</option></select></label>}
         <label className="form-wide">Job notes<textarea rows={3} value={draft.notes} onChange={e=>change('notes',e.target.value)} placeholder="Access details, parts, or instructions"/></label>
       </div>
       {error&&<p className="editor-error" role="alert">{error}</p>}
-      <div className="editor-actions"><button type="button" className="cancel-btn" onClick={onCancel}>Cancel</button><button type="submit" className="primary-btn" disabled={submitting||saving||(live&&!writesEnabled)}><Check size={16}/>{submitting||saving?'Saving…':isNew?'Create booking':'Save changes'}</button></div>
+      <div className="editor-actions"><button type="button" className="cancel-btn" onClick={onCancel}>Cancel</button><button type="submit" className="primary-btn" disabled={submitting||saving||!writesEnabled}><Check size={16}/>{submitting||saving?'Saving…':isNew?'Create booking':'Save changes'}</button></div>
     </form>
   </section></div>
 }
