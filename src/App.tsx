@@ -26,7 +26,7 @@ const fmtDay = (d: Date, opts: Intl.DateTimeFormatOptions) => Number.isFinite(d.
 const fmtTimestamp = (value: string) => { const date = new Date(value.replace(' ', 'T')); return Number.isNaN(date.getTime()) ? value : date.toLocaleString('en-GB') }
 const isHealthSafetyPdf = (file: JobFile) => {
   const isPdf = /\.pdf(?:$|[?#])/i.test(file.name) || /(?:^|[./+ -])pdf(?:$|[./+ -])/i.test(file.fileType) || /application\/pdf/i.test(file.fileType)
-  return isPdf && /risk assessment|method statement|health and safety|permit|asbestos/i.test(file.name)
+  return isPdf && /risk\s*assessment|method statement|health and safety|permit|asbestos/i.test(file.name)
 }
 const fmtJobListDate = (value: string | null | undefined) => {
   if (!value) return 'Not recorded'
