@@ -13,11 +13,14 @@ type JobVisit = { id: string; staffUuid: string; staffName: string; startDate: s
 type SupplierInvoice = { uuid: string; supplier: string | null; amountDue: string | null; netAmount?: string | null; vatAmount?: string | null; invoiceTotal?: string | null; vatStatus?: 'included' | 'exclusive' | 'unknown'; invoiceNumber: string | null; timestamp: string | null; name: string }
 type PendingScheduleChange = { original: Job; updated: Job }
 type AllServiceM8Job = Job & { jobDate: string | null; lastVisitedDate: string | null }
+type TimesheetStaffSummary = { staffUuid: string; staffName: string; shifts: number; workedMinutes: number; breakMinutes: number }
 type Customer = { uuid: string; name: string; phone: string; address?: string; postcode?: string }
 type PersonalCalendarEvent = { id: string; title: string; start: string; end: string; calendarDate: string; endCalendarDate: string; startMinute: number; endMinute: number; allDay: boolean }
 const baseDate = new Date()
 const dateAt = (offset: number) => { const d = new Date(baseDate); d.setDate(d.getDate() + offset); return d }
 const dayKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
+const weekStartDateKey = () => { const date = new Date(); date.setDate(date.getDate() - ((date.getDay() + 6) % 7)); return dayKey(date) }
+const formatHours = (value: number) => `${Math.floor(value / 60)}h${value % 60 ? ` ${String(value % 60).padStart(2, '0')}m` : ''}`
 const offsetForDay = (value: string) => {
   const [year, month, day] = value.split('-').map(Number)
   return Math.round((Date.UTC(year, month - 1, day) - Date.UTC(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate())) / 86400000)
@@ -102,7 +105,7 @@ function SchedulerApp() {
   const [scheduleChangeError, setScheduleChangeError] = useState('')
   const [scheduleRefresh, setScheduleRefresh] = useState(0)
   const [view, setView] = useState<View>('Dispatch board')
-  const [page, setPage] = useState<'schedule'|'jobs'>('schedule')
+  const [page, setPage] = useState<'schedule'|'jobs'|'timesheets'>('schedule')
   const [offset, setOffset] = useState(0)
   const dateToolbarRef = useRef<HTMLDivElement>(null)
   const [compactDateVisible, setCompactDateVisible] = useState(false)
@@ -149,6 +152,12 @@ function SchedulerApp() {
   const [allJobsMoreLoading, setAllJobsMoreLoading] = useState(false)
   const [allJobsMoreError, setAllJobsMoreError] = useState('')
   const [allJobsVisitsStatus, setAllJobsVisitsStatus] = useState<'idle'|'loading'|'loaded'|'error'>('idle')
+  const [timesheetFrom, setTimesheetFrom] = useState(weekStartDateKey)
+  const [timesheetTo, setTimesheetTo] = useState(() => dayKey(new Date()))
+  const [timesheetStatus, setTimesheetStatus] = useState<'idle'|'loading'|'loaded'|'error'>('idle')
+  const [timesheetError, setTimesheetError] = useState('')
+  const [timesheetRows, setTimesheetRows] = useState<TimesheetStaffSummary[]>([])
+  const [timesheetRefresh, setTimesheetRefresh] = useState(0)
   const allJobsSentinelRef = useRef<HTMLDivElement>(null)
   const allJobsMoreLoadingRef = useRef(false)
   const allJobsVisitDatesRef = useRef<Record<string, string>>({})
@@ -207,6 +216,22 @@ function SchedulerApp() {
       .catch(error => { if (current) { setAllJobsError(error.message || 'Could not load ServiceM8 jobs.'); setAllJobsStatus('error') } })
     return () => { current = false }
   }, [connection, connectionCode, page, allJobsRefresh])
+  useEffect(() => {
+    if (connection !== 'live' || page !== 'timesheets') return
+    let current = true
+    if (!timesheetFrom || !timesheetTo || timesheetFrom > timesheetTo) {
+      setTimesheetStatus('error')
+      setTimesheetError('Choose a valid date range. The start date must be on or before the end date.')
+      return
+    }
+    setTimesheetStatus('loading')
+    setTimesheetError('')
+    fetch(`/api/servicem8/timesheet?from=${timesheetFrom}&to=${timesheetTo}`, { headers: { 'X-Scheduler-Access-Code': connectionCode } })
+      .then(async response => { const body = await response.json() as { staff?: TimesheetStaffSummary[]; error?: string }; if (!response.ok) throw new Error(body.error || 'Could not load ServiceM8 timesheets.'); return body })
+      .then(body => { if (current) { setTimesheetRows(body.staff || []); setTimesheetStatus('loaded') } })
+      .catch(error => { if (current) { setTimesheetError(error.message || 'Could not load ServiceM8 timesheets.'); setTimesheetStatus('error') } })
+    return () => { current = false }
+  }, [connection, connectionCode, page, timesheetFrom, timesheetTo, timesheetRefresh])
   useEffect(() => {
     if (connection !== 'live' || page !== 'jobs' || allJobsStatus !== 'loaded') return
     let current = true
@@ -539,7 +564,7 @@ function SchedulerApp() {
       {page==='schedule'&&compactDateVisible&&<div className="sticky-date-nav" aria-label="Change schedule date"><button className="arrow-btn" onClick={()=>shift(-1)} aria-label="Previous day"><ArrowLeft size={16}/></button><button className="today-btn" onClick={()=>setOffset(0)}>Today</button><button className="arrow-btn" onClick={()=>shift(1)} aria-label="Next day"><ArrowRight size={16}/></button><label className="sticky-date-current"><span>{fmtDay(days[0],{weekday:'short',day:'numeric',month:'short',year:'numeric'})}</span><input type="date" aria-label="Choose schedule date" value={dayKey(days[0])} onChange={event=>{if(event.target.value)setOffset(offsetForDay(event.target.value))}}/></label></div>}
       <div className="top-actions"><span className="connection-pill"><i/> {liveWritesEnabled?'SERVICEM8 · LIVE EDITS':'SERVICEM8 · READ ONLY'}</span><button className="connect-action" onClick={disconnectServiceM8}>Disconnect</button></div>
     </header>
-    <nav className="main-page-nav" aria-label="Main pages"><button className={page==='schedule'?'active':''} onClick={()=>setPage('schedule')}><CalendarDays size={16}/>Schedule</button><button className={page==='jobs'?'active':''} onClick={()=>setPage('jobs')}><BriefcaseBusiness size={16}/>All Jobs</button></nav>
+    <nav className="main-page-nav" aria-label="Main pages"><button className={page==='schedule'?'active':''} onClick={()=>setPage('schedule')}><CalendarDays size={16}/>Schedule</button><button className={page==='jobs'?'active':''} onClick={()=>setPage('jobs')}><BriefcaseBusiness size={16}/>All Jobs</button><button className={page==='timesheets'?'active':''} onClick={()=>setPage('timesheets')}><Clock3 size={16}/>Timesheets</button></nav>
     <main className="main-content">
       {page==='schedule' ? <>
       <div className="page-heading"><div><div className="eyebrow">SERVICEM8 <span>/</span> SCHEDULING</div><h1>Schedule</h1><p>Live jobs and staff from ServiceM8.</p></div><button className="primary-btn" onClick={createJob}><Plus size={17}/> New ServiceM8 booking</button></div>
@@ -556,7 +581,7 @@ function SchedulerApp() {
         </div> : <div className="dispatch-board"><div className="dispatch-staff-col"><div className="dispatch-head">TEAM</div><div className="dispatch-calendar-person"><div><b>iCloud</b></div><button type="button" onClick={personalCalendarStatus==='connected'?disconnectPersonalCalendar:connectPersonalCalendar}>{personalCalendarStatus==='connected'?'Disconnect':personalCalendarCode?'Refresh':'Connect'}</button></div>{staff.map(p=><div className="dispatch-person" key={p.id} title={p.name} aria-label={`Staff: ${p.name}`}><div className="staff-avatar" style={{background:p.color}}>{p.initials}</div></div>)}</div><div className="dispatch-scroll"><div className="dispatch-timeline">{hourSlots.map(h=><div key={h}>{timeLabel(h)}</div>)}<div>17:00</div></div><div className="dispatch-calendar-lane">{hourSlots.map(h=><i key={h}/>)}{personalCalendarStatus==='loading'&&<span className="calendar-lane-message">Loading iCloud calendar…</span>}{personalCalendarStatus==='error'&&<span className="calendar-lane-message error">{personalCalendarMessage}</span>}{personalCalendarStatus==='disconnected'&&<span className="calendar-lane-message">Connect your personal calendar to see events</span>}{personalCalendarStatus==='connected'&&personalEventsForSelectedDay.length===0&&<span className="calendar-lane-message">No events from this feed on {personalCalendarDateLabel}</span>}{personalEventsForSelectedDay.map(event=>{const startMinute=event.allDay?420:event.startMinute;const endMinute=event.allDay?1020:(event.endCalendarDate>event.calendarDate?1020:event.endMinute);if(event.allDay)return <div className="personal-calendar-event all-day" key={event.id} title={event.title}><b>All day</b><span>{event.title}</span></div>;if(endMinute<=420||startMinute>=1020)return null;const visibleStart=Math.max(420,startMinute),visibleEnd=Math.min(1020,Math.max(visibleStart+15,endMinute));return <div className="personal-calendar-event" key={event.id} style={{left:`${(visibleStart-420)/600*100}%`,width:`${Math.max((visibleEnd-visibleStart)/600*100,3)}%`}} title={event.title}><b>{`${String(Math.floor(event.startMinute/60)).padStart(2,'0')}:${String(event.startMinute%60).padStart(2,'0')}`}</b><span>{event.title}</span></div>})}</div>{staff.map(person=><div className="dispatch-lane" key={person.id} data-staff-id={person.id}>{hourSlots.map(h=><i key={h}/>)}{filteredJobs.filter(j=>assignedStaff(j).includes(person.id)&&j.date===dayKey(days[0])).map(j=><DispatchJob key={`${j.id}-${person.id}`} job={j} sourceStaffId={person.id} editable={liveWritesEnabled} onClick={()=>setSelected(j)} onPropose={change=>{setScheduleChangeError('');setPendingScheduleChange(change)}} />)}</div>)}</div></div>}
       </section>
       <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>{liveWritesEnabled?'Live editing enabled':'Read only · live changes disabled'}</span></footer>
-      </> : <>
+      </> : page==='jobs' ? <>
       <div className="page-heading"><div><div className="eyebrow">SERVICEM8 <span>/</span> JOBS</div><h1>All Jobs</h1><p>Search and browse your ServiceM8 jobs.</p></div><button className="refresh-jobs-button" onClick={()=>{setAllJobsStatus('idle');setAllJobsRefresh(value=>value+1)}} disabled={allJobsStatus==='loading'}><RefreshCw size={16}/>{allJobsStatus==='loading'?'Refreshing…':'Refresh jobs'}</button></div>
       {connectionMessage&&<div className="connection-message" role="status">{connectionMessage}</div>}
       <section className="all-jobs-panel">
@@ -583,6 +608,15 @@ function SchedulerApp() {
         </>}
       </section>
       <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>{allJobsStatus==='loaded'?`${allJobs.length}${allJobsHasMore?' jobs loaded so far':' active jobs loaded'}`:'Live ServiceM8 jobs'}</span></footer>
+      </> : <>
+      <div className="page-heading"><div><div className="eyebrow">SERVICEM8 <span>/</span> STAFF HOURS</div><h1>Timesheets</h1><p>Actual staff clock-on time, less recorded lunch breaks.</p></div><button className="refresh-jobs-button" onClick={()=>setTimesheetRefresh(value=>value+1)} disabled={timesheetStatus==='loading'}><RefreshCw size={16}/>{timesheetStatus==='loading'?'Refreshing…':'Refresh hours'}</button></div>
+      <section className="timesheet-panel">
+        <div className="timesheet-toolbar"><label><span>From</span><input aria-label="Timesheet start date" type="date" value={timesheetFrom} onChange={event=>setTimesheetFrom(event.target.value)}/></label><label><span>To</span><input aria-label="Timesheet end date" type="date" value={timesheetTo} onChange={event=>setTimesheetTo(event.target.value)}/></label><button onClick={()=>{setTimesheetFrom(weekStartDateKey());setTimesheetTo(dayKey(new Date()))}}>This week</button><button onClick={()=>{const monday=new Date();monday.setDate(monday.getDate()-((monday.getDay()+6)%7)-7);const sunday=new Date(monday);sunday.setDate(sunday.getDate()+6);setTimesheetFrom(dayKey(monday));setTimesheetTo(dayKey(sunday))}}>Last week</button></div>
+        {timesheetStatus==='loading'&&<p className="all-jobs-state">Loading staff timesheets…</p>}
+        {timesheetStatus==='error'&&<p className="timesheet-error" role="alert">{timesheetError}</p>}
+        {timesheetStatus==='loaded'&&<>{timesheetRows.length?<div className="timesheet-table-wrap"><table className="timesheet-table"><thead><tr><th>Employee</th><th>Shifts</th><th>Lunch</th><th>Hours worked</th></tr></thead><tbody>{timesheetRows.map(person=><tr key={person.staffUuid}><th scope="row">{person.staffName}</th><td>{person.shifts}</td><td>{formatHours(person.breakMinutes)}</td><td><strong>{formatHours(person.workedMinutes)}</strong></td></tr>)}</tbody><tfoot><tr><th colSpan={3}>Total hours worked</th><td><strong>{formatHours(timesheetRows.reduce((sum, person)=>sum+person.workedMinutes,0))}</strong></td></tr></tfoot></table></div>:<p className="all-jobs-state">No staff clock events were found for this date range.</p>}<p className="timesheet-footnote">Hours are calculated from completed ServiceM8 clock-on and clock-off shifts. Only shifts with both events are included.</p></>}
+      </section>
+      <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>Staff time events · {timesheetFrom} to {timesheetTo}</span></footer>
       </>}
     </main>
     {pendingScheduleChange&&<div className="schedule-confirm-backdrop" onClick={()=>{if(!savingBooking){setPendingScheduleChange(null);setScheduleChangeError('')}}}><section className="schedule-confirm-panel" role="dialog" aria-modal="true" aria-labelledby="schedule-confirm-title" onClick={event=>event.stopPropagation()}><div className="schedule-confirm-heading"><div><span className="eyebrow">DISPATCH BOARD</span><h2 id="schedule-confirm-title">Confirm booking change</h2></div><button className="icon-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} aria-label="Cancel booking change" disabled={savingBooking}><X size={19}/></button></div><p className="schedule-confirm-job"><b>{pendingScheduleChange.updated.customer}</b><span>{pendingScheduleChange.updated.title}{pendingScheduleChange.updated.jobNumber&&` · ${pendingScheduleChange.updated.jobNumber}`}</span></p><div className="schedule-confirm-change"><div><label>FROM</label><b>{formatDispatchChange(pendingScheduleChange.original,staff)}</b></div><ArrowRight size={17}/><div><label>TO</label><b>{formatDispatchChange(pendingScheduleChange.updated,staff)}</b></div></div>{scheduleChangeError&&<p className="schedule-confirm-error" role="alert">{scheduleChangeError}</p>}<div className="schedule-confirm-actions"><button className="schedule-cancel-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} disabled={savingBooking}>Cancel</button><button className="primary-btn" onClick={()=>void confirmScheduleChange()} disabled={savingBooking}>{savingBooking?'Saving…':'Confirm change'}</button></div></section></div>}

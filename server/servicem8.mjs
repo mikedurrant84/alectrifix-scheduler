@@ -501,6 +501,91 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
           res.end(JSON.stringify({ error: status === 401 || status === 403 ? 'ServiceM8 rejected access to recorded visits. Check the API key permissions.' : 'Could not load recorded visit dates.' }))
         }
       })
+      server.middlewares.use('/api/servicem8/timesheet', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!apiKey || !accessCode) { res.statusCode = 503; res.end(JSON.stringify({ error: 'The ServiceM8 connection is not configured.' })); return }
+        if (!hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The access code is incorrect.' })); return }
+        try {
+          const parsed = new URL(req.url, 'http://localhost')
+          const from = parsed.searchParams.get('from') || ''
+          const to = parsed.searchParams.get('to') || ''
+          if (!isValidDateKey(from) || !isValidDateKey(to) || from > to) { res.statusCode = 400; res.end(JSON.stringify({ error: 'Choose a valid timesheet date range.' })); return }
+          const rangeStart = Date.parse(`${from}T00:00:00Z`)
+          const rangeEnd = Date.parse(`${addDateKeyDays(to, 1)}T00:00:00Z`)
+          if (rangeEnd - rangeStart > 366 * 86400000) { res.statusCode = 400; res.end(JSON.stringify({ error: 'Choose a date range of one year or less.' })); return }
+          const scanFrom = addDateKeyDays(from, -1)
+          const scanTo = addDateKeyDays(to, 1)
+          const eventFilter = `active eq 1 and timestamp gt '${scanFrom} 00:00:00' and timestamp lt '${scanTo} 23:59:59'`
+          const [events, staffRecords] = await Promise.all([
+            getAllPages('stafftimeevent.json', eventFilter, apiKey),
+            getList('staff.json', null, apiKey)
+          ])
+          const staffByUuid = new Map(staffRecords.filter(person => person.uuid).map(person => [person.uuid, person]))
+          const eventsByStaff = new Map()
+          for (const event of events) {
+            if (!event.staff_uuid || !/^(CLOCK_ON|CLOCK_OFF|LUNCH_START|LUNCH_END)$/.test(String(event.event_name)) || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(event.timestamp || ''))) continue
+            if (!eventsByStaff.has(event.staff_uuid)) eventsByStaff.set(event.staff_uuid, [])
+            eventsByStaff.get(event.staff_uuid).push(event)
+          }
+          const summaries = []
+          const staffUuids = new Set([...staffRecords.filter(person => String(person.active) === '1').map(person => person.uuid), ...eventsByStaff.keys()])
+          for (const staffUuid of staffUuids) {
+            const person = staffByUuid.get(staffUuid) || {}
+            const name = [person.first, person.last].filter(Boolean).join(' ') || person.name || 'Staff member'
+            const staffEvents = (eventsByStaff.get(staffUuid) || []).sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+            const shifts = []
+            let shift = null
+            for (const event of staffEvents) {
+              if (event.event_name === 'CLOCK_ON') {
+                if (!shift) shift = { start: event.timestamp, breaks: [] }
+              } else if (event.event_name === 'LUNCH_START' && shift && !shift.lunchStart) {
+                shift.lunchStart = event.timestamp
+              } else if (event.event_name === 'LUNCH_END' && shift?.lunchStart) {
+                shift.breaks.push({ start: shift.lunchStart, end: event.timestamp })
+                shift.lunchStart = null
+              } else if (event.event_name === 'CLOCK_OFF' && shift) {
+                if (shift.lunchStart) shift.breaks.push({ start: shift.lunchStart, end: event.timestamp })
+                shifts.push({ ...shift, end: event.timestamp })
+                shift = null
+              }
+            }
+            let workedMilliseconds = 0
+            let breakMilliseconds = 0
+            let shiftCount = 0
+            for (const item of shifts) {
+              const start = Date.parse(`${item.start.replace(' ', 'T')}Z`)
+              const end = Date.parse(`${item.end.replace(' ', 'T')}Z`)
+              if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue
+              const clippedStart = Math.max(start, rangeStart)
+              const clippedEnd = Math.min(end, rangeEnd)
+              if (clippedEnd <= clippedStart) continue
+              shiftCount += 1
+              let shiftBreakMilliseconds = 0
+              for (const pause of item.breaks) {
+                const pauseStart = Date.parse(`${pause.start.replace(' ', 'T')}Z`)
+                const pauseEnd = Date.parse(`${pause.end.replace(' ', 'T')}Z`)
+                if (Number.isFinite(pauseStart) && Number.isFinite(pauseEnd) && pauseEnd > pauseStart) shiftBreakMilliseconds += Math.max(0, Math.min(pauseEnd, clippedEnd) - Math.max(pauseStart, clippedStart))
+              }
+              breakMilliseconds += shiftBreakMilliseconds
+              workedMilliseconds += Math.max(0, clippedEnd - clippedStart - shiftBreakMilliseconds)
+            }
+            summaries.push({ staffUuid, staffName: name, shifts: shiftCount, workedMinutes: Math.round(workedMilliseconds / 60000), breakMinutes: Math.round(breakMilliseconds / 60000) })
+          }
+          summaries.sort((a, b) => a.staffName.localeCompare(b.staffName, 'en-GB'))
+          res.end(JSON.stringify({ from, to, staff: summaries }))
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502
+          res.statusCode = status
+          const message = status === 401 || status === 403
+            ? `ServiceM8 denied access to staff time events (HTTP ${status}). Check that the API key has read access to timesheets.`
+            : status === 429
+              ? 'ServiceM8 is temporarily limiting timesheet requests. Wait a moment and try again.'
+              : 'Could not load ServiceM8 timesheet events.'
+          res.end(JSON.stringify({ error: message }))
+        }
+      })
       server.middlewares.use('/api/servicem8/jobs', async (req, res) => {
         res.setHeader('Content-Type', 'application/json')
         res.setHeader('Cache-Control', 'no-store')
@@ -798,6 +883,11 @@ function isValidDateKey(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
   const date = new Date(`${value}T00:00:00Z`)
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
+function addDateKeyDays(value, days) {
+  const date = new Date(`${value}T00:00:00Z`)
+  date.setUTCDate(date.getUTCDate() + days)
+  return date.toISOString().slice(0, 10)
 }
 
 async function extractSupplierInvoiceFromPdf(attachment, jobNumber, apiKey) {
