@@ -52,6 +52,8 @@ const dispatchStatusColor = (status: string, fallback: string) => {
   return fallback
 }
 const isFireAlarmJob = (description: string) => /fire\s+alarm\s+test(?:ing)?/i.test(description)
+const isEmergencyLightingJob = (description: string) => /\b(?:em\s+(?:lighting|light)|emergency\s+(?:lighting|light))\s+test\b/i.test(description)
+const jobPictogramClass = (description: string) => isFireAlarmJob(description) ? 'fire-alarm-job' : isEmergencyLightingJob(description) ? 'emergency-lighting-job' : ''
 const minutes = (time: string) => { const [h,m] = time.split(':').map(Number); return h*60+m }
 const timeLabel = (m: number) => `${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`
 const formatDispatchChange = (job: Job, staff: Staff[]) => {
@@ -598,7 +600,7 @@ function SchedulerApp() {
         {allJobsStatus==='loaded'&&<>
           <div className="all-jobs-count">Showing {visibleAllJobs.length} of {allJobs.length} loaded jobs{allJobsHasMore?' · More load as you scroll':''}{allJobsSort==='visited'&&allJobsVisitsStatus==='loading'?' · Loading visit dates…':''}</div>
           {allJobsVisitsStatus==='error'&&<p className="all-jobs-progress-note">Visit dates could not be loaded; job search is still available.</p>}
-          {visibleAllJobs.length?<div className="all-jobs-list">{visibleAllJobs.map(job=><button className={`all-job-row${isFireAlarmJob(job.title)?' fire-alarm-job':''}`} key={job.serviceM8JobUuid} style={{backgroundColor:dispatchStatusColor(job.status,job.color||'#ffffff')}} onClick={()=>setSelected(job)}>
+          {visibleAllJobs.length?<div className="all-jobs-list">{visibleAllJobs.map(job=><button className={`all-job-row ${jobPictogramClass(job.title)}`} key={job.serviceM8JobUuid} style={{backgroundColor:dispatchStatusColor(job.status,job.color||'#ffffff')}} onClick={()=>setSelected(job)}>
             {job.serviceM8JobUuid&&<AllJobPhotoPreview jobUuid={job.serviceM8JobUuid} accessCode={connectionCode}/>}
             <div className="all-job-main"><span className={`status-tag ${String(job.status).toLowerCase().replace(/\s+/g,'-')}`}><i/>{job.status}</span><div><strong>{job.customer}</strong><span>{job.title}</span></div></div>
             <div className="all-job-number">{job.jobNumber||'No job number'}</div>
@@ -856,7 +858,7 @@ function DispatchJob({ job, sourceStaffId, editable, onClick, onPropose }: { job
   const start = minutes(job.start)
   const shownDuration = Math.max(15, Math.min(job.duration, 1020 - start))
   return <>
-    <div role="button" tabIndex={0} aria-label={`${job.customer}, ${job.title}, ${job.start}, ${job.duration} minutes. ${editable ? 'Press and hold to move; use the right handle to resize.' : 'Open job details.'}`} title={editable ? 'Press and hold to move · hold the right handle to resize' : 'Open job details'} className={`dispatch-job dispatch-job-${job.status.toLowerCase().replace(/\s+/g,'-')}${isFireAlarmJob(job.title)?' fire-alarm-job':''}${preview?' is-dragging':''}`} style={{left:`${(start-420)/600*100}%`,width:`${Math.max(shownDuration/600*100,3)}%`,background:dispatchStatusColor(job.status,job.color)}} onClick={()=>{if(skipClickRef.current){skipClickRef.current=false;return}onClick()}} onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();onClick()}}} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={cancelPointer} onTouchStart={touchStart} onTouchMove={touchMove} onTouchEnd={touchEnd} onTouchCancel={touchCancel} onContextMenu={event=>event.preventDefault()}>
+    <div role="button" tabIndex={0} aria-label={`${job.customer}, ${job.title}, ${job.start}, ${job.duration} minutes. ${editable ? 'Press and hold to move; use the right handle to resize.' : 'Open job details.'}`} title={editable ? 'Press and hold to move · hold the right handle to resize' : 'Open job details'} className={`dispatch-job dispatch-job-${job.status.toLowerCase().replace(/\s+/g,'-')} ${jobPictogramClass(job.title)}${preview?' is-dragging':''}`} style={{left:`${(start-420)/600*100}%`,width:`${Math.max(shownDuration/600*100,3)}%`,background:dispatchStatusColor(job.status,job.color)}} onClick={()=>{if(skipClickRef.current){skipClickRef.current=false;return}onClick()}} onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();onClick()}}} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={cancelPointer} onTouchStart={touchStart} onTouchMove={touchMove} onTouchEnd={touchEnd} onTouchCancel={touchCancel} onContextMenu={event=>event.preventDefault()}>
       <b>{job.customer}</b><span>{job.start} · {job.title}</span>{job.jobNumber&&<span className="dispatch-job-number">{job.jobNumber}</span>}<span className="dispatch-job-duration">{Math.floor(job.duration/60)}h{job.duration%60?` ${job.duration%60}m`:''}</span><i className="dispatch-resize-handle" aria-hidden="true"/>
     </div>
     {preview&&createPortal(<div className="dispatch-drag-preview" style={{left:preview.left,top:preview.top,width:preview.width}}><b>{job.customer}</b><span>{timeLabel(preview.start)} · {job.title}</span></div>,document.body)}
