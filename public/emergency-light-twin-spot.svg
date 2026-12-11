@@ -1,10 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 150" fill="none">
-  <path d="m70 66 29 23-33 15-22-34 26-4Zm100 0-29 23 33 15 22-34-26-4Z" fill="#fff4cc" fill-opacity=".78"/>
-  <path d="M95 79 74 59m71 20 21-20" stroke="#52645a" stroke-width="8" stroke-linecap="round"/>
-  <g transform="rotate(-31 61 53)"><rect x="43" y="39" width="38" height="25" rx="8" fill="#52645a"/><rect x="48" y="43" width="27" height="17" rx="6" fill="#f6f8f2"/><circle cx="61.5" cy="51.5" r="6" fill="#fff0b2"/></g>
-  <g transform="rotate(31 179 53)"><rect x="159" y="39" width="38" height="25" rx="8" fill="#52645a"/><rect x="165" y="43" width="27" height="17" rx="6" fill="#f6f8f2"/><circle cx="178.5" cy="51.5" r="6" fill="#fff0b2"/></g>
-  <rect x="80" y="79" width="80" height="40" rx="9" fill="#4d6657"/>
-  <rect x="88" y="86" width="64" height="25" rx="5" fill="#f5f7f2"/>
-  <circle cx="139" cy="98.5" r="3" fill="#74cf75"/>
-  <path d="M98 93h23" stroke="#d7dfd7" stroke-width="3" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="case" x1=".2" y1=".1" x2=".8" y2="1"><stop stop-color="#fff"/><stop offset=".75" stop-color="#f5f6f3"/><stop offset="1" stop-color="#d9dedb"/></linearGradient>
+    <linearGradient id="lens" x1=".2" y1="0" x2=".8" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#e9f0f1"/></linearGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fffbe8" stop-opacity=".75"/><stop offset="1" stop-color="#fffbe8" stop-opacity="0"/></linearGradient>
+    <filter id="shadow" x="-.2" y="-.2" width="1.5" height="1.6"><feGaussianBlur stdDeviation="2"/></filter>
+  </defs>
+  <!-- Soft beams behind the fixture -->
+  <path d="m66 60-24 42 72 4-28-45m85 2 25 47-70 1 22-48" fill="url(#beam)"/>
+  <!-- Twin adjustable mounting arms and connecting cable -->
+  <path d="M75 81 78 64l13-12m68 29-2-19-13-11" stroke="#424b4c" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M94 47c10-11 25-11 37-3l12 8" stroke="#252c2e" stroke-width="4" stroke-linecap="round"/>
+  <!-- Rear lamp housings -->
+  <g transform="rotate(-12 69 39)">
+    <rect x="40" y="17" width="57" height="45" rx="12" fill="#343a3c"/>
+    <rect x="48" y="12" width="54" height="43" rx="12" fill="url(#case)" stroke="#aeb7b8" stroke-width="2"/>
+    <rect x="53" y="17" width="44" height="33" rx="9" fill="url(#lens)" stroke="#d3dcdd" stroke-width="1.5"/>
+    <path d="M58 22h34M56 27h39M55 32h40M55 37h39M57 42h35M64 19v29M73 18v31M82 18v31M91 20v27" stroke="#dae2e3" stroke-width=".8" opacity=".8"/>
+    <circle cx="54" cy="18" r="1.5" fill="#9ba5a6"/><circle cx="92" cy="18" r="1.5" fill="#9ba5a6"/><circle cx="54" cy="49" r="1.5" fill="#9ba5a6"/><circle cx="92" cy="49" r="1.5" fill="#9ba5a6"/>
+  </g>
+  <g transform="rotate(10 171 49)">
+    <rect x="143" y="29" width="55" height="43" rx="12" fill="#343a3c"/>
+    <rect x="138" y="24" width="54" height="43" rx="12" fill="url(#case)" stroke="#aeb7b8" stroke-width="2"/>
+    <rect x="143" y="29" width="44" height="33" rx="9" fill="url(#lens)" stroke="#d3dcdd" stroke-width="1.5"/>
+    <path d="M148 34h34M146 39h39M145 44h40M145 49h39M147 54h35M154 31v29M163 30v31M172 30v31M181 32v27" stroke="#dae2e3" stroke-width=".8" opacity=".8"/>
+    <circle cx="144" cy="30" r="1.5" fill="#9ba5a6"/><circle cx="182" cy="30" r="1.5" fill="#9ba5a6"/><circle cx="144" cy="61" r="1.5" fill="#9ba5a6"/><circle cx="182" cy="61" r="1.5" fill="#9ba5a6"/>
+  </g>
+  <!-- Wall-mounted emergency battery enclosure -->
+  <path d="m37 77 12-7 155 7-9 8-151-1Z" fill="#b9c0bd"/>
+  <path d="m45 78 158 4v54L45 128V78Z" fill="url(#case)" stroke="#aeb7b5" stroke-width="2"/>
+  <path d="m45 78 10 4v49l-10-3V78Z" fill="#e4e8e5" stroke="#b5bcba" stroke-width="1"/>
+  <path d="M58 87 192 90v34L58 121V87Z" fill="#fff" fill-opacity=".42" stroke="#d9dedd" stroke-width="1"/>
+  <circle cx="54" cy="86" r="2" fill="#a4adab"/><circle cx="194" cy="91" r="2" fill="#a4adab"/><circle cx="54" cy="121" r="2" fill="#a4adab"/><circle cx="194" cy="127" r="2" fill="#a4adab"/>
+  <circle cx="63" cy="101" r="3" fill="#68b872"/><circle cx="63" cy="101" r="1.2" fill="#bbf1b9"/>
+  <path d="M71 96v12" stroke="#c9d0cd" stroke-width="2" stroke-linecap="round"/>
 </svg>
