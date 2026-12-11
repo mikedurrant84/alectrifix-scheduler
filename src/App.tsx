@@ -13,7 +13,9 @@ type JobVisit = { id: string; staffUuid: string; staffName: string; startDate: s
 type SupplierInvoice = { uuid: string; supplier: string | null; amountDue: string | null; netAmount?: string | null; vatAmount?: string | null; invoiceTotal?: string | null; vatStatus?: 'included' | 'exclusive' | 'unknown'; invoiceNumber: string | null; timestamp: string | null; name: string }
 type PendingScheduleChange = { original: Job; updated: Job }
 type AllServiceM8Job = Job & { jobDate: string | null; lastVisitedDate: string | null }
-type TimesheetStaffSummary = { staffUuid: string; staffName: string; shifts: number; workedMinutes: number; breakMinutes: number }
+type TimesheetStaffSummary = { staffUuid: string; staffName: string; shifts: number; workedMinutes: number; breakMinutes: number; dailyMinutes: Record<string, number> }
+type PayrollWeekInput = { collegeAttended: boolean; holidayHours: number; baseDeductionHours: number }
+type BankHoliday = { date: string; title: string }
 type Customer = { uuid: string; name: string; phone: string; address?: string; postcode?: string }
 type PersonalCalendarEvent = { id: string; title: string; start: string; end: string; calendarDate: string; endCalendarDate: string; startMinute: number; endMinute: number; allDay: boolean }
 const baseDate = new Date()
@@ -21,6 +23,8 @@ const dateAt = (offset: number) => { const d = new Date(baseDate); d.setDate(d.g
 const dayKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
 const weekStartDateKey = () => { const date = new Date(); date.setDate(date.getDate() - ((date.getDay() + 6) % 7)); return dayKey(date) }
 const formatHours = (value: number) => `${Math.floor(value / 60)}h${value % 60 ? ` ${String(value % 60).padStart(2, '0')}m` : ''}`
+const addDateKeyDays = (value: string, days: number) => { if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return ''; const [year, month, day] = value.split('-').map(Number); const date = new Date(Date.UTC(year, month - 1, day + days)); return Number.isNaN(date.getTime()) ? '' : `${date.getUTCFullYear()}-${String(date.getUTCMonth()+1).padStart(2,'0')}-${String(date.getUTCDate()).padStart(2,'0')}` }
+const loadPayrollPreference = <T,>(key: string, fallback: T): T => { try { const value = localStorage.getItem(key); return value ? JSON.parse(value) as T : fallback } catch { return fallback } }
 const offsetForDay = (value: string) => {
   const [year, month, day] = value.split('-').map(Number)
   return Math.round((Date.UTC(year, month - 1, day) - Date.UTC(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate())) / 86400000)
@@ -155,8 +159,13 @@ function SchedulerApp() {
   const [allJobsMoreLoading, setAllJobsMoreLoading] = useState(false)
   const [allJobsMoreError, setAllJobsMoreError] = useState('')
   const [allJobsVisitsStatus, setAllJobsVisitsStatus] = useState<'idle'|'loading'|'loaded'|'error'>('idle')
-  const [timesheetFrom, setTimesheetFrom] = useState(weekStartDateKey)
-  const [timesheetTo, setTimesheetTo] = useState(() => dayKey(new Date()))
+  const [payrollWeekStart, setPayrollWeekStart] = useState(weekStartDateKey)
+  const [payrollWeekCount, setPayrollWeekCount] = useState<4|5>(4)
+  const [timesheetVisibleStaffIds, setTimesheetVisibleStaffIds] = useState<string[]|null>(() => loadPayrollPreference<string[]|null>('alectrifix-timesheet-visible-staff-v1', null))
+  const [payrollWeekInputs, setPayrollWeekInputs] = useState<Record<string,PayrollWeekInput>>(() => loadPayrollPreference('alectrifix-payroll-week-inputs-v1', {}))
+  const [bankHolidayRates, setBankHolidayRates] = useState<Record<string,string>>(() => loadPayrollPreference('alectrifix-payroll-bank-holiday-rates-v1', {}))
+  const [bankHolidays, setBankHolidays] = useState<BankHoliday[]>([])
+  const [bankHolidaysStatus, setBankHolidaysStatus] = useState<'idle'|'loading'|'loaded'|'error'>('idle')
   const [timesheetStatus, setTimesheetStatus] = useState<'idle'|'loading'|'loaded'|'error'>('idle')
   const [timesheetError, setTimesheetError] = useState('')
   const [timesheetRows, setTimesheetRows] = useState<TimesheetStaffSummary[]>([])
@@ -170,6 +179,32 @@ function SchedulerApp() {
     const start = dateAt(offset)
     return [start]
   }, [offset])
+  const today = new Date()
+  const monthStart = dayKey(new Date(today.getFullYear(), today.getMonth(), 1))
+  const monthEnd = dayKey(new Date(today.getFullYear(), today.getMonth() + 1, 0))
+  const payrollWeekEnd = payrollWeekStart ? addDateKeyDays(payrollWeekStart, payrollWeekCount * 7 - 1) : ''
+  const timesheetQueryFrom = payrollWeekStart && payrollWeekStart < monthStart ? payrollWeekStart : monthStart
+  const timesheetQueryTo = payrollWeekEnd && payrollWeekEnd > monthEnd ? payrollWeekEnd : monthEnd
+  const payrollStartIsMonday = Boolean(payrollWeekStart) && new Date(`${payrollWeekStart}T12:00:00`).getDay() === 1
+  const visibleTimesheetRows = timesheetRows.filter(person => timesheetVisibleStaffIds ? timesheetVisibleStaffIds.includes(person.staffUuid) : !/\balistair\b|\bmichael\b|\bmike\b/i.test(person.staffName))
+  const bankHolidayByDate = new Map(bankHolidays.map(holiday => [holiday.date, holiday.title]))
+  const payrollWeekDates = Array.from({ length: payrollWeekCount }, (_, index) => addDateKeyDays(payrollWeekStart, index * 7))
+  const payrollWeekSummary = (person: TimesheetStaffSummary, weekStart: string) => {
+    const input = payrollWeekInputs[`${person.staffUuid}:${weekStart}`] || { collegeAttended: false, holidayHours: 0, baseDeductionHours: 0 }
+    const dates = Array.from({ length: 7 }, (_, index) => addDateKeyDays(weekStart, index))
+    const weekdays = dates.slice(0, 5).filter(date => !bankHolidayByDate.has(date))
+    const weekdayMinutes = weekdays.reduce((sum, date) => sum + (person.dailyMinutes?.[date] || 0), 0)
+    const weekendMinutes = dates.slice(5).filter(date => !bankHolidayByDate.has(date)).reduce((sum, date) => sum + (person.dailyMinutes?.[date] || 0), 0)
+    const bankHolidayDates = dates.filter(date => bankHolidayByDate.has(date))
+    const bankHolidayCreditMinutes = bankHolidayDates.filter(date => { const weekday = new Date(`${date}T12:00:00`).getDay(); return weekday >= 1 && weekday <= 5 }).length * 450
+    const bankHolidayWorked = bankHolidayDates.map(date => ({ date, title: bankHolidayByDate.get(date)!, minutes: person.dailyMinutes?.[date] || 0 })).filter(item => item.minutes > 0)
+    const baseMinutes = Math.max(0, 2250 - Math.round(Math.max(0, Math.min(37.5, Number(input.baseDeductionHours) || 0)) * 60))
+    const holidayMinutes = Math.round(Math.max(0, Math.min(37.5, Number(input.holidayHours) || 0)) * 60)
+    const collegeMinutes = input.collegeAttended ? 450 : 0
+    const weekdayThreshold = Math.max(0, baseMinutes - holidayMinutes - collegeMinutes - bankHolidayCreditMinutes)
+    const weekdayOvertime = Math.max(0, weekdayMinutes - weekdayThreshold)
+    return { input, dates, weekdayMinutes, weekendMinutes, bankHolidayDates, bankHolidayCreditMinutes, bankHolidayWorked, baseMinutes, weekdayThreshold, weekdayOneXMinutes: Math.min(300, weekdayOvertime), weekdayOnePointFiveMinutes: Math.max(0, weekdayOvertime - 300), holidayMinutes, collegeMinutes }
+  }
   useEffect(() => {
     const updateCompactDate = () => {
       const toolbar = dateToolbarRef.current
@@ -222,19 +257,35 @@ function SchedulerApp() {
   useEffect(() => {
     if (connection !== 'live' || page !== 'timesheets') return
     let current = true
-    if (!timesheetFrom || !timesheetTo || timesheetFrom > timesheetTo) {
+    if (!payrollStartIsMonday) {
       setTimesheetStatus('error')
-      setTimesheetError('Choose a valid date range. The start date must be on or before the end date.')
+      setTimesheetError('Choose a Monday as the first day of the overtime week.')
       return
     }
     setTimesheetStatus('loading')
     setTimesheetError('')
-    fetch(`/api/servicem8/timesheet?from=${timesheetFrom}&to=${timesheetTo}`, { headers: { 'X-Scheduler-Access-Code': connectionCode } })
+    fetch(`/api/servicem8/timesheet?from=${timesheetQueryFrom}&to=${timesheetQueryTo}`, { headers: { 'X-Scheduler-Access-Code': connectionCode } })
       .then(async response => { const body = await response.json() as { staff?: TimesheetStaffSummary[]; error?: string }; if (!response.ok) throw new Error(body.error || 'Could not load ServiceM8 timesheets.'); return body })
       .then(body => { if (current) { setTimesheetRows(body.staff || []); setTimesheetStatus('loaded') } })
       .catch(error => { if (current) { setTimesheetError(error.message || 'Could not load ServiceM8 timesheets.'); setTimesheetStatus('error') } })
     return () => { current = false }
-  }, [connection, connectionCode, page, timesheetFrom, timesheetTo, timesheetRefresh])
+  }, [connection, connectionCode, page, payrollStartIsMonday, timesheetQueryFrom, timesheetQueryTo, timesheetRefresh])
+  useEffect(() => {
+    if (connection !== 'live' || page !== 'timesheets') return
+    let current = true
+    setBankHolidaysStatus('loading')
+    fetch('/api/uk-bank-holidays', { headers: { 'X-Scheduler-Access-Code': connectionCode } })
+      .then(async response => { const body = await response.json() as { holidays?: BankHoliday[]; error?: string }; if (!response.ok) throw new Error(body.error || 'Could not load England bank holidays.'); return body })
+      .then(body => { if (current) { setBankHolidays(body.holidays || []); setBankHolidaysStatus('loaded') } })
+      .catch(() => { if (current) setBankHolidaysStatus('error') })
+    return () => { current = false }
+  }, [connection, connectionCode, page])
+  useEffect(() => {
+    if (timesheetVisibleStaffIds !== null || !timesheetRows.length) return
+    const visibleIds = timesheetRows.filter(person => !/\balistair\b|\bmichael\b|\bmike\b/i.test(person.staffName)).map(person => person.staffUuid)
+    setTimesheetVisibleStaffIds(visibleIds)
+    try { localStorage.setItem('alectrifix-timesheet-visible-staff-v1', JSON.stringify(visibleIds)) } catch { /* Browser storage is optional. */ }
+  }, [timesheetRows, timesheetVisibleStaffIds])
   useEffect(() => {
     if (connection !== 'live' || page !== 'jobs' || allJobsStatus !== 'loaded') return
     let current = true
@@ -424,6 +475,37 @@ function SchedulerApp() {
     } catch { setConnectionMessage('Could not load more job diary notes. Please try again.') }
     finally { setDiaryNotesMoreLoading(false) }
   }
+  const setPayrollWeekInput = (staffUuid: string, weekStart: string, change: Partial<PayrollWeekInput>) => {
+    const key = `${staffUuid}:${weekStart}`
+    setPayrollWeekInputs(current => {
+      const next = { ...current, [key]: { ...(current[key] || { collegeAttended: false, holidayHours: 0, baseDeductionHours: 0 }), ...change } }
+      try { localStorage.setItem('alectrifix-payroll-week-inputs-v1', JSON.stringify(next)) } catch { /* Browser storage is optional. */ }
+      return next
+    })
+  }
+  const setBankHolidayRate = (staffUuid: string, date: string, rate: string) => {
+    const key = `${staffUuid}:${date}`
+    setBankHolidayRates(current => {
+      const next = { ...current, [key]: rate }
+      try { localStorage.setItem('alectrifix-payroll-bank-holiday-rates-v1', JSON.stringify(next)) } catch { /* Browser storage is optional. */ }
+      return next
+    })
+  }
+  const toggleTimesheetStaff = (staffUuid: string) => {
+    const current = timesheetVisibleStaffIds ?? timesheetRows.filter(person => !/\balistair\b|\bmichael\b|\bmike\b/i.test(person.staffName)).map(person => person.staffUuid)
+    const next = current.includes(staffUuid) ? current.filter(id => id !== staffUuid) : [...current, staffUuid]
+    setTimesheetVisibleStaffIds(next)
+    try { localStorage.setItem('alectrifix-timesheet-visible-staff-v1', JSON.stringify(next)) } catch { /* Browser storage is optional. */ }
+  }
+  const showAllTimesheetStaff = (show: boolean) => {
+    const next = show ? timesheetRows.map(person => person.staffUuid) : []
+    setTimesheetVisibleStaffIds(next)
+    try { localStorage.setItem('alectrifix-timesheet-visible-staff-v1', JSON.stringify(next)) } catch { /* Browser storage is optional. */ }
+  }
+  const updatePayrollWeekCount = (count: 4|5) => setPayrollWeekCount(count)
+  const payrollWeekDateLabel = (value: string) => new Date(`${value}T12:00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+  const monthElapsedDates = Array.from({ length: Math.max(0, Math.round((Date.parse(`${(dayKey(today) < monthEnd ? dayKey(today) : monthEnd)}T00:00:00Z`) - Date.parse(`${monthStart}T00:00:00Z`)) / 86400000) + 1) }, (_, index) => addDateKeyDays(monthStart, index))
+  const monthExpectedDates = monthElapsedDates.filter(date => { const weekday = new Date(`${date}T12:00:00`).getDay(); return weekday >= 1 && weekday <= 5 && !bankHolidayByDate.has(date) })
   const dateLabel = fmtDay(days[0], { weekday:'long', day:'numeric', month:'long', year:'numeric' })
   const filteredJobs = jobs.filter(j => `${j.title} ${j.customer} ${j.id}`.toLowerCase().includes(query.toLowerCase()))
   const allJobStatuses = [...new Set(allJobs.map(job => String(job.status || 'Other')))].sort((a, b) => a.localeCompare(b))
@@ -612,14 +694,46 @@ function SchedulerApp() {
       </section>
       <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>{allJobsStatus==='loaded'?`${allJobs.length}${allJobsHasMore?' jobs loaded so far':' active jobs loaded'}`:'Live ServiceM8 jobs'}</span></footer>
       </> : <>
-      <div className="page-heading"><div><div className="eyebrow">SERVICEM8 <span>/</span> STAFF HOURS</div><h1>Timesheets</h1><p>Actual staff clock-on time, less recorded lunch breaks.</p></div><button className="refresh-jobs-button" onClick={()=>setTimesheetRefresh(value=>value+1)} disabled={timesheetStatus==='loading'}><RefreshCw size={16}/>{timesheetStatus==='loading'?'Refreshing…':'Refresh hours'}</button></div>
-      <section className="timesheet-panel">
-        <div className="timesheet-toolbar"><label><span>From</span><input aria-label="Timesheet start date" type="date" value={timesheetFrom} onChange={event=>setTimesheetFrom(event.target.value)}/></label><label><span>To</span><input aria-label="Timesheet end date" type="date" value={timesheetTo} onChange={event=>setTimesheetTo(event.target.value)}/></label><button onClick={()=>{setTimesheetFrom(weekStartDateKey());setTimesheetTo(dayKey(new Date()))}}>This week</button><button onClick={()=>{const monday=new Date();monday.setDate(monday.getDate()-((monday.getDay()+6)%7)-7);const sunday=new Date(monday);sunday.setDate(sunday.getDate()+6);setTimesheetFrom(dayKey(monday));setTimesheetTo(dayKey(sunday))}}>Last week</button></div>
-        {timesheetStatus==='loading'&&<p className="all-jobs-state">Loading staff timesheets…</p>}
+      <div className="page-heading"><div><div className="eyebrow">SERVICEM8 <span>/</span> PAYROLL HOURS</div><h1>Timesheets &amp; Payroll</h1><p>Review recorded hours and prepare weekly payroll hour lines for Xero.</p></div><button className="refresh-jobs-button" onClick={()=>setTimesheetRefresh(value=>value+1)} disabled={timesheetStatus==='loading'}><RefreshCw size={16}/>{timesheetStatus==='loading'?'Refreshing…':'Refresh hours'}</button></div>
+      <section className="timesheet-panel payroll-panel">
+        <div className="payroll-period-controls"><label><span>First overtime week starts (Monday)</span><input aria-label="First overtime week starting Monday" type="date" value={payrollWeekStart} onChange={event=>setPayrollWeekStart(event.target.value)}/></label><label><span>Number of overtime weeks</span><select aria-label="Number of overtime weeks" value={payrollWeekCount} onChange={event=>updatePayrollWeekCount(Number(event.target.value) as 4|5)}><option value={4}>4 weeks</option><option value={5}>5 weeks</option></select></label><div className="payroll-period-note">Overtime weeks run Monday to Sunday. The attendance summary below covers {new Date(`${monthStart}T12:00:00`).toLocaleDateString('en-GB',{month:'long',year:'numeric'})}.</div></div>
+        <div className="timesheet-staff-filter"><div className="timesheet-staff-filter-heading"><b>Staff to include</b><div><button type="button" onClick={()=>showAllTimesheetStaff(true)}>Show all</button><button type="button" onClick={()=>showAllTimesheetStaff(false)}>Clear</button></div></div><div className="timesheet-staff-checkboxes">{timesheetRows.map(person=><label key={person.staffUuid}><input type="checkbox" checked={timesheetVisibleStaffIds ? timesheetVisibleStaffIds.includes(person.staffUuid) : !/\balistair\b|\bmichael\b|\bmike\b/i.test(person.staffName)} onChange={()=>toggleTimesheetStaff(person.staffUuid)}/><span>{person.staffName}</span></label>)}</div></div>
+        {timesheetStatus==='loading'&&<p className="all-jobs-state">Loading staff clock events…</p>}
         {timesheetStatus==='error'&&<p className="timesheet-error" role="alert">{timesheetError}</p>}
-        {timesheetStatus==='loaded'&&<>{timesheetRows.length?<div className="timesheet-table-wrap"><table className="timesheet-table"><thead><tr><th>Employee</th><th>Shifts</th><th>Lunch</th><th>Hours worked</th></tr></thead><tbody>{timesheetRows.map(person=><tr key={person.staffUuid}><th scope="row">{person.staffName}</th><td>{person.shifts}</td><td>{formatHours(person.breakMinutes)}</td><td><strong>{formatHours(person.workedMinutes)}</strong></td></tr>)}</tbody><tfoot><tr><th colSpan={3}>Total hours worked</th><td><strong>{formatHours(timesheetRows.reduce((sum, person)=>sum+person.workedMinutes,0))}</strong></td></tr></tfoot></table></div>:<p className="all-jobs-state">No staff clock events were found for this date range.</p>}<p className="timesheet-footnote">Hours are calculated from completed ServiceM8 clock-on and clock-off shifts. Only shifts with both events are included.</p></>}
+        {bankHolidaysStatus==='loading'&&<p className="payroll-status-note">Loading England bank holidays from GOV.UK…</p>}
+        {bankHolidaysStatus==='error'&&<p className="payroll-warning" role="alert">England bank holidays could not be loaded. Payroll calculations may miss bank holiday credits.</p>}
+        {!payrollStartIsMonday&&<p className="payroll-warning" role="alert">Choose a Monday to start the overtime weeks.</p>}
+        {timesheetStatus==='loaded'&&bankHolidaysStatus==='error'&&<p className="payroll-warning">Payroll totals are hidden until England bank holiday dates load, to avoid using an incomplete calculation.</p>}
+        {timesheetStatus==='loaded'&&payrollStartIsMonday&&bankHolidaysStatus==='loaded'&&<>
+          {!visibleTimesheetRows.length?<p className="all-jobs-state">Select at least one staff member to show payroll details.</p>:<div className="payroll-employee-list">{visibleTimesheetRows.map(person=>{
+            const weekResults=payrollWeekDates.map(weekStart=>({weekStart,...payrollWeekSummary(person,weekStart)}))
+            const normalMinutes=weekResults.reduce((sum,item)=>sum+item.baseMinutes,0)
+            const weekdayOneX=weekResults.reduce((sum,item)=>sum+item.weekdayOneXMinutes,0)
+            const weekdayOnePointFive=weekResults.reduce((sum,item)=>sum+item.weekdayOnePointFiveMinutes,0)
+            const weekendOnePointFive=weekResults.reduce((sum,item)=>sum+item.weekendMinutes,0)
+            const bankHolidayTotals:Record<string,number>={}
+            let unansweredBankHoliday=false
+            for(const item of weekResults) for(const holiday of item.bankHolidayWorked){const rate=bankHolidayRates[`${person.staffUuid}:${holiday.date}`]||'';if(!rate)unansweredBankHoliday=true;else bankHolidayTotals[rate]=(bankHolidayTotals[rate]||0)+holiday.minutes}
+            const monthMinutes=monthElapsedDates.reduce((sum,date)=>sum+(person.dailyMinutes?.[date]||0),0)
+            const monthClockedDays=monthExpectedDates.filter(date=>(person.dailyMinutes?.[date]||0)>0).length
+            const monthBankHolidays=monthElapsedDates.filter(date=>bankHolidayByDate.has(date)).length
+            const monthWorkedBankHolidays=monthElapsedDates.filter(date=>bankHolidayByDate.has(date)&&(person.dailyMinutes?.[date]||0)>0)
+            return <article className="payroll-employee-card" key={person.staffUuid}>
+              <header className="payroll-employee-heading"><h2>{person.staffName}</h2><span>{person.shifts} recorded shifts · {formatHours(person.workedMinutes)} total in loaded range</span></header>
+              <div className="payroll-weeks">{weekResults.map((item,index)=><section className="payroll-week" key={item.weekStart}>
+                <div className="payroll-week-heading"><b>Week {index+1}</b><span>{payrollWeekDateLabel(item.weekStart)} – {payrollWeekDateLabel(addDateKeyDays(item.weekStart,6))}</span></div>
+                <div className="payroll-week-inputs"><label className="payroll-college-check"><input type="checkbox" checked={item.input.collegeAttended} onChange={event=>setPayrollWeekInput(person.staffUuid,item.weekStart,{collegeAttended:event.target.checked})}/><span>Attended college this week <small>+7.5 normal hours</small></span></label><label><span>Holiday hours</span><input type="number" min="0" max="37.5" step="0.5" value={item.input.holidayHours} onChange={event=>setPayrollWeekInput(person.staffUuid,item.weekStart,{holidayHours:Math.max(0,Math.min(37.5,Number(event.target.value)||0))})}/></label><label><span>Sick/unpaid hours deducted</span><input type="number" min="0" max="37.5" step="0.5" value={item.input.baseDeductionHours} onChange={event=>setPayrollWeekInput(person.staffUuid,item.weekStart,{baseDeductionHours:Math.max(0,Math.min(37.5,Number(event.target.value)||0))})}/></label></div>
+                <div className="payroll-week-results"><div><span>Standard paid hours</span><b>{formatHours(item.baseMinutes)}</b></div><div><span>Weekday clocked (excl. bank holidays)</span><b>{formatHours(item.weekdayMinutes)}</b></div><div><span>Bank holiday normal credit</span><b>{formatHours(item.bankHolidayCreditMinutes)}</b></div><div><span>Weekday overtime at 1× (first 5h)</span><b>{formatHours(item.weekdayOneXMinutes)}</b></div><div><span>Weekday overtime at 1.5× (over 5h)</span><b>{formatHours(item.weekdayOnePointFiveMinutes)}</b></div><div><span>Weekend hours at 1.5×</span><b>{formatHours(item.weekendMinutes)}</b></div></div>
+                {item.bankHolidayWorked.length>0&&<div className="payroll-bank-holiday-work"><b>Bank holiday work · choose a pay rate</b>{item.bankHolidayWorked.map(holiday=><label className="payroll-bank-rate" key={holiday.date}><span>{payrollWeekDateLabel(holiday.date)} · {holiday.title} · {formatHours(holiday.minutes)}</span><select aria-label={`Pay rate for ${person.staffName} on ${holiday.title}`} value={bankHolidayRates[`${person.staffUuid}:${holiday.date}`]||''} onChange={event=>setBankHolidayRate(person.staffUuid,holiday.date,event.target.value)}><option value="">Choose rate</option><option value="1">1×</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="2.5">2.5×</option></select></label>)}</div>}
+              </section>)}</div>
+              <section className="payroll-xero-lines"><h3>Hours to enter in Xero · {unansweredBankHoliday&&<span className="payroll-required">Choose bank holiday rate(s) above</span>}</h3><div className="payroll-line-grid"><div><span>Standard hours</span><b>{formatHours(normalMinutes)}</b></div><div><span>Overtime 1×</span><b>{formatHours(weekdayOneX)}</b></div><div><span>Weekday overtime 1.5×</span><b>{formatHours(weekdayOnePointFive)}</b></div><div><span>Weekend overtime 1.5×</span><b>{formatHours(weekendOnePointFive)}</b></div>{Object.entries(bankHolidayTotals).sort(([a],[b])=>Number(a)-Number(b)).map(([rate,minutes])=><div key={rate}><span>Bank holiday work {rate}×</span><b>{formatHours(minutes)}</b></div>)}</div></section>
+              <section className="payroll-month-summary"><div className="payroll-month-heading"><h3>{new Date(`${monthStart}T12:00:00`).toLocaleDateString('en-GB',{month:'long',year:'numeric'})} attendance</h3><span>1st–{new Date(`${monthEnd}T12:00:00`).getDate()} · clocked weekdays through today</span></div><div className="payroll-month-lines"><div><span>Clocked weekdays</span><b className={monthClockedDays<monthExpectedDates.length?'payroll-attendance-gap':''}>{monthClockedDays} / {monthExpectedDates.length}</b></div><div><span>Clocked hours this month</span><b>{formatHours(monthMinutes)}</b></div><div><span>Bank holidays accounted for</span><b>{monthBankHolidays}</b></div>{monthWorkedBankHolidays.length>0&&<div className="payroll-month-holiday-work"><span>Clocked on bank holiday</span><b>{monthWorkedBankHolidays.map(date=>`${payrollWeekDateLabel(date)} · ${formatHours(person.dailyMinutes[date])}`).join(', ')}</b></div>}</div>{monthClockedDays<monthExpectedDates.length&&<p className="payroll-attendance-note">{monthExpectedDates.length-monthClockedDays} weekday(s) have no clock record. Check for college, holiday, sickness or unpaid leave.</p>}<p className="payroll-attendance-note">Bank holidays are excluded from expected clocked weekdays and paid as normal hours. College and leave adjustments are shown in the weekly overtime rows.</p></section>
+            </article>
+          })}</div>}
+          <p className="timesheet-footnote">Weekly calculation: standard paid hours are 37.5 less the sick/unpaid deduction. College, holiday and weekday bank holiday hours fill that base. Weekday clocked hours above the remaining base produce up to 5 hours at 1×, then 1.5×. Weekend hours are always listed at 1.5×. College and leave inputs apply to the selected overtime weeks; attendance checks count missing clock records. Inputs are saved on this device.</p>
+        </>}
       </section>
-      <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>Staff time events · {timesheetFrom} to {timesheetTo}</span></footer>
+      <footer className="page-foot"><span><i/> Connected to ServiceM8</span><span>Staff time events · {timesheetQueryFrom} to {timesheetQueryTo}</span></footer>
       </>}
     </main>
     {pendingScheduleChange&&<div className="schedule-confirm-backdrop" onClick={()=>{if(!savingBooking){setPendingScheduleChange(null);setScheduleChangeError('')}}}><section className="schedule-confirm-panel" role="dialog" aria-modal="true" aria-labelledby="schedule-confirm-title" onClick={event=>event.stopPropagation()}><div className="schedule-confirm-heading"><div><span className="eyebrow">DISPATCH BOARD</span><h2 id="schedule-confirm-title">Confirm booking change</h2></div><button className="icon-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} aria-label="Cancel booking change" disabled={savingBooking}><X size={19}/></button></div><p className="schedule-confirm-job"><b>{pendingScheduleChange.updated.customer}</b><span>{pendingScheduleChange.updated.title}{pendingScheduleChange.updated.jobNumber&&` · ${pendingScheduleChange.updated.jobNumber}`}</span></p><div className="schedule-confirm-change"><div><label>FROM</label><b>{formatDispatchChange(pendingScheduleChange.original,staff)}</b></div><ArrowRight size={17}/><div><label>TO</label><b>{formatDispatchChange(pendingScheduleChange.updated,staff)}</b></div></div>{scheduleChangeError&&<p className="schedule-confirm-error" role="alert">{scheduleChangeError}</p>}<div className="schedule-confirm-actions"><button className="schedule-cancel-btn" onClick={()=>{setPendingScheduleChange(null);setScheduleChangeError('')}} disabled={savingBooking}>Cancel</button><button className="primary-btn" onClick={()=>void confirmScheduleChange()} disabled={savingBooking}>{savingBooking?'Saving…':'Confirm change'}</button></div></section></div>}

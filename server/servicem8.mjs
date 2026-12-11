@@ -61,6 +61,8 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
   let activeCompanies = null
   let activeCompaniesFetchedAt = 0
   let activeCompaniesPromise = null
+  let bankHolidaysCache = null
+  let bankHolidaysFetchedAt = 0
   const getActiveCompanies = async () => {
     if (activeCompanies && Date.now() - activeCompaniesFetchedAt < 5 * 60 * 1000) return activeCompanies
     if (!activeCompaniesPromise) {
@@ -94,6 +96,27 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
       serviceM8Plugin(apiKey, accessCode, writesEnabled, personalCalendar).configureServer(server)
     },
     configureServer(server) {
+      server.middlewares.use('/api/uk-bank-holidays', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'GET') { res.statusCode = 405; res.end(JSON.stringify({ error: 'Method not allowed' })); return }
+        if (!accessCode || !hasValidAccessCode(req, accessCode)) { res.statusCode = 401; res.end(JSON.stringify({ error: 'The access code is incorrect.' })); return }
+        try {
+          if (!bankHolidaysCache || Date.now() - bankHolidaysFetchedAt > 12 * 60 * 60 * 1000) {
+            const response = await fetch('https://www.gov.uk/bank-holidays.json', { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) })
+            if (!response.ok) throw new Error('Could not retrieve the GOV.UK bank holiday list.')
+            const body = await response.json()
+            const events = body?.['england-and-wales']?.events
+            if (!Array.isArray(events)) throw new Error('The GOV.UK bank holiday list was not in the expected format.')
+            bankHolidaysCache = events.filter(event => isValidDateKey(event.date) && typeof event.title === 'string').map(event => ({ date: event.date, title: event.title }))
+            bankHolidaysFetchedAt = Date.now()
+          }
+          res.end(JSON.stringify({ holidays: bankHolidaysCache }))
+        } catch {
+          res.statusCode = 502
+          res.end(JSON.stringify({ error: 'Could not load England bank holidays from GOV.UK.' }))
+        }
+      })
       server.middlewares.use('/api/icloud-calendar/config', (req, res) => {
         res.setHeader('Content-Type', 'application/json')
         res.setHeader('Cache-Control', 'no-store')
@@ -554,6 +577,17 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
             let workedMilliseconds = 0
             let breakMilliseconds = 0
             let shiftCount = 0
+            const workedByDate = new Map()
+            const addIntervalByDate = (start, end, sign) => {
+              let cursor = start
+              while (cursor < end) {
+                const date = new Date(cursor).toISOString().slice(0, 10)
+                const nextDay = Date.parse(`${addDateKeyDays(date, 1)}T00:00:00Z`)
+                const intervalEnd = Math.min(end, nextDay)
+                workedByDate.set(date, (workedByDate.get(date) || 0) + sign * (intervalEnd - cursor))
+                cursor = intervalEnd
+              }
+            }
             for (const item of shifts) {
               const start = Date.parse(`${item.start.replace(' ', 'T')}Z`)
               const end = Date.parse(`${item.end.replace(' ', 'T')}Z`)
@@ -562,16 +596,25 @@ export function serviceM8Plugin(apiKey, accessCode, writesEnabled = false, perso
               const clippedEnd = Math.min(end, rangeEnd)
               if (clippedEnd <= clippedStart) continue
               shiftCount += 1
+              addIntervalByDate(clippedStart, clippedEnd, 1)
               let shiftBreakMilliseconds = 0
               for (const pause of item.breaks) {
                 const pauseStart = Date.parse(`${pause.start.replace(' ', 'T')}Z`)
                 const pauseEnd = Date.parse(`${pause.end.replace(' ', 'T')}Z`)
-                if (Number.isFinite(pauseStart) && Number.isFinite(pauseEnd) && pauseEnd > pauseStart) shiftBreakMilliseconds += Math.max(0, Math.min(pauseEnd, clippedEnd) - Math.max(pauseStart, clippedStart))
+                if (Number.isFinite(pauseStart) && Number.isFinite(pauseEnd) && pauseEnd > pauseStart) {
+                  const clippedBreakStart = Math.max(pauseStart, clippedStart)
+                  const clippedBreakEnd = Math.min(pauseEnd, clippedEnd)
+                  if (clippedBreakEnd > clippedBreakStart) {
+                    shiftBreakMilliseconds += clippedBreakEnd - clippedBreakStart
+                    addIntervalByDate(clippedBreakStart, clippedBreakEnd, -1)
+                  }
+                }
               }
               breakMilliseconds += shiftBreakMilliseconds
               workedMilliseconds += Math.max(0, clippedEnd - clippedStart - shiftBreakMilliseconds)
             }
-            summaries.push({ staffUuid, staffName: name, shifts: shiftCount, workedMinutes: Math.round(workedMilliseconds / 60000), breakMinutes: Math.round(breakMilliseconds / 60000) })
+            const dailyMinutes = Object.fromEntries([...workedByDate.entries()].filter(([, value]) => value > 0).sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => [date, Math.round(value / 60000)]))
+            summaries.push({ staffUuid, staffName: name, shifts: shiftCount, workedMinutes: Math.round(workedMilliseconds / 60000), breakMinutes: Math.round(breakMilliseconds / 60000), dailyMinutes })
           }
           summaries.sort((a, b) => a.staffName.localeCompare(b.staffName, 'en-GB'))
           res.end(JSON.stringify({ from, to, staff: summaries }))
